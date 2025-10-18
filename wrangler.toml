@@ -29,3 +29,17 @@ preview_id = "your-preview-kv-namespace-id"
 [vars]
 JWT_SECRET = "your-jwt-secret-key-will-be-set-in-production"
 ENCRYPTION_KEY = "your-encryption-key-will-be-set-in-production"
+
+# Google OAuth
+GOOGLE_CLIENT_ID = "915813839065-gjk571jigtkqu4l4hjdllv0q5904v8ig.apps.googleusercontent.com"
+GOOGLE_CLIENT_SECRET = "your-google-client-secret"
+GOOGLE_REDIRECT_URI = "http://localhost:5173/auth/google/callback"
+GOOGLE_SCOPES = "openid email profile https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"
+
+# HubSpot OAuth
+HUBSPOT_CLIENT_ID = "256bb95c-7c89-4a4d-b138-d39bc9a917eb"
+HUBSPOT_CLIENT_SECRET = "your-hubspot-client-secret"
+HUBSPOT_REDIRECT_URI = "http://localhost:5173/auth/hubspot/callback"
+
+# Frontend URL for redirects
+FRONTEND_URL = "http://localhost:5173"

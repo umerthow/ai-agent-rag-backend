@@ -4,6 +4,7 @@ export interface GoogleOAuthConfig {
   clientId: string;
   clientSecret: string;
   redirectUri: string;
+  scopes?: string[];
 }
 
 export interface GoogleTokenResponse {
@@ -31,7 +32,8 @@ export class GoogleOAuthService {
 
   constructor(config: GoogleOAuthConfig) {
     this.config = config;
-    this.scopes = [
+    // Use provided scopes or default scopes
+    this.scopes = config.scopes || [
       'openid',
       'email',
       'profile',

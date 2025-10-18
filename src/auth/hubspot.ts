@@ -15,12 +15,12 @@ export interface HubSpotTokenResponse {
 }
 
 export interface HubSpotUserInfo {
-  portalId: number;
-  appId: number;
-  userId: number;
-  user: string;
-  hubDomain: string;
-  scopes: string[];
+  portalId?: number;
+  appId?: number;
+  userId?: number;
+  user?: string;
+  hubDomain?: string;
+  scopes?: string[];
 }
 
 export class HubSpotOAuthService {
@@ -29,18 +29,30 @@ export class HubSpotOAuthService {
 
   constructor(config: HubSpotOAuthConfig) {
     this.config = config;
+    // Essential scopes for HubSpot OAuth - removed 'social' scope that requires special permissions
     this.scopes = [
-      'contacts',
-      'timeline',
-      'content',
-      'reports',
-      'social',
-      'automation',
+      'content','automation','timeline',
       'crm.objects.contacts.read',
       'crm.objects.contacts.write',
       'crm.objects.companies.read',
+      'crm.objects.companies.write',
       'crm.objects.deals.read',
+      'crm.objects.deals.write',
+      'crm.lists.read',
+      'crm.schemas.contacts.read',
+      'crm.schemas.companies.read',
+      'crm.schemas.deals.read'
     ];
+    
+    // Additional scopes you can add if your HubSpot account has access:
+    // 'timeline' - Requires Marketing Hub Professional or higher
+    // 'content' - Requires Marketing Hub Professional or higher  
+    // 'social' - Requires Social Media Tools (not available in all plans)
+    // 'automation' - Requires Marketing Hub Professional or higher
+    // 'forms' - Usually available with Marketing Hub
+    // 'tickets' - Requires Service Hub
+    // 'files' - File manager access
+    // 'communication_preferences.read' & 'communication_preferences.write'
   }
 
   generateAuthUrl(): { authUrl: string; state: string } {

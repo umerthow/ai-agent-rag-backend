@@ -9,6 +9,7 @@ export interface Env {
   GOOGLE_CLIENT_ID: string;
   GOOGLE_CLIENT_SECRET: string;
   GOOGLE_REDIRECT_URI?: string;
+  GOOGLE_SCOPES?: string;
   HUBSPOT_CLIENT_ID: string;
   HUBSPOT_CLIENT_SECRET: string;
   HUBSPOT_REDIRECT_URI?: string;
