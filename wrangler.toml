@@ -1,0 +1,31 @@
+name = "ai-agent-rag-backend"
+main = "src/index.ts"
+compatibility_date = "2023-12-01"
+
+[build]
+command = "npm run build"
+
+[env.staging]
+name = "ai-agent-rag-backend-staging"
+vars = { ENVIRONMENT = "staging" }
+
+[env.production]
+name = "ai-agent-rag-backend-production"
+vars = { ENVIRONMENT = "production" }
+
+# KV Namespaces for caching
+[[kv_namespaces]]
+binding = "TOKEN_CACHE"
+id = "your-kv-namespace-id"
+preview_id = "your-preview-kv-namespace-id"
+
+# D1 Database (optional for session storage)
+# [[d1_databases]]
+# binding = "SESSION_DB"
+# database_name = "ai-agent-sessions"
+# database_id = "your-d1-database-id"
+
+# Variables that will be available in the environment
+[vars]
+JWT_SECRET = "your-jwt-secret-key-will-be-set-in-production"
+ENCRYPTION_KEY = "your-encryption-key-will-be-set-in-production"
