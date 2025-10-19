@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { DatabaseService } from '../database/supabase';
 import { RAGService, SearchFilters, MultiSourceSearchOptions } from './rag';
 import { ToolService } from './tools';
+import { AIChatService } from './aiChatService';
 
 const chat = new Hono();
 
@@ -442,6 +443,129 @@ chat.get('/search/sources', async (c) => {
       error: { 
         code: 'SOURCES_ERROR', 
         message: 'Failed to get search sources' 
+      } 
+    }, 500);
+  }
+});
+
+// AI Chat endpoint with function calling and memory
+chat.post('/ai-chat', async (c) => {
+  try {
+    const payload = c.get('jwtPayload');
+    const { message, sessionId } = await c.req.json();
+
+    if (!message || typeof message !== 'string') {
+      return c.json({
+        error: { 
+          code: 'INVALID_MESSAGE', 
+          message: 'Message is required and must be a string' 
+        }
+      }, 400);
+    }
+
+    // Initialize AI Chat service
+    const aiChatService = new AIChatService(c.env as any);
+    
+    // Process the chat with AI, RAG, and tool calling
+    const result = await aiChatService.chat(
+      message,
+      payload.sub,
+      sessionId
+    );
+
+    return c.json({
+      response: result.response,
+      sources: result.sources,
+      suggestedActions: result.suggestedActions,
+      tasksCreated: result.tasksCreated,
+      timestamp: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error('AI Chat error:', error);
+    return c.json({ 
+      error: { 
+        code: 'AI_CHAT_ERROR', 
+        message: 'Failed to process AI chat request' 
+      } 
+    }, 500);
+  }
+});
+
+// Create or get chat session
+chat.post('/session', async (c) => {
+  try {
+    const payload = c.get('jwtPayload');
+    const { title } = await c.req.json();
+
+    const db = new DatabaseService(c.env);
+    
+    // Create a new chat session
+    const sessionId = crypto.randomUUID();
+    const session = {
+      id: sessionId,
+      user_id: payload.sub,
+      title: title || 'New Conversation',
+      last_message_at: new Date().toISOString(),
+      created_at: new Date().toISOString()
+    };
+
+    // Note: You'll need to create a chat_sessions table or store in existing table
+    // For now, just return the session info
+    
+    return c.json({
+      session: {
+        id: sessionId,
+        title: session.title,
+        createdAt: session.created_at
+      }
+    });
+
+  } catch (error) {
+    console.error('Session creation error:', error);
+    return c.json({ 
+      error: { 
+        code: 'SESSION_ERROR', 
+        message: 'Failed to create chat session' 
+      } 
+    }, 500);
+  }
+});
+
+// Get active tasks
+chat.get('/tasks', async (c) => {
+  try {
+    const payload = c.get('jwtPayload');
+    const status = c.req.query('status') || 'all';
+
+    const db = new DatabaseService(c.env);
+    
+    // Get user's tasks
+    const tasks = await db.getUserTasks(payload.sub);
+    
+    // Filter by status if specified
+    const filteredTasks = status === 'all' 
+      ? tasks 
+      : tasks.filter(task => task.status === status);
+
+    return c.json({
+      tasks: filteredTasks.map(task => ({
+        id: task.id,
+        title: task.title,
+        description: task.description,
+        status: task.status,
+        createdAt: task.created_at,
+        updatedAt: task.updated_at,
+        result: task.result
+      }))
+    });
+
+  } catch (error) {
+    console.error('Tasks error:', error);
+    return c.json({ 
+      error: { 
+        code: 'TASKS_ERROR', 
+        message: 'Failed to fetch tasks' 
       } 
     }, 500);
   }

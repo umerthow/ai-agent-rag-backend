@@ -171,8 +171,6 @@ export class RAGService {
         metadataFilter
       );
 
-            console.log('rawResults', rawResults);
-
       // Transform results to include proper source information
       const results: SearchResult[] = rawResults.map(result => ({
         id: result.id,
@@ -182,7 +180,6 @@ export class RAGService {
         source: this.transformSource(result),
       }));
 
-      console.log(results);
 
       // Apply filters and enhance relevance scoring
       let filteredResults = this.applyAdvancedFilters(results, filters);

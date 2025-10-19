@@ -27,6 +27,14 @@ export interface OAuthCredentials {
   updated_at: string;
 }
 
+export interface ChatSession {
+  id: string;
+  user_id: string;
+  title?: string;
+  last_message_at?: string;
+  created_at: string;
+}
+
 export interface ChatMessage {
   id: string;
   user_id: string;
@@ -198,6 +206,40 @@ export class DatabaseService {
   }
 
   // Chat operations
+  async createChatSession(session: Partial<ChatSession>): Promise<ChatSession> {
+    const { data, error } = await this.supabase
+      .from('chat_sessions')
+      .insert(session)
+      .select()
+      .single();
+
+    if (error) throw error;
+    return data;
+  }
+
+  async getChatSession(sessionId: string): Promise<ChatSession | null> {
+    const { data, error } = await this.supabase
+      .from('chat_sessions')
+      .select('*')
+      .eq('id', sessionId)
+      .single();
+
+    if (error && error.code !== 'PGRST116') throw error;
+    return data;
+  }
+
+  async updateChatSession(sessionId: string, updates: Partial<ChatSession>): Promise<ChatSession> {
+    const { data, error } = await this.supabase
+      .from('chat_sessions')
+      .update({ ...updates, last_message_at: new Date().toISOString() })
+      .eq('id', sessionId)
+      .select()
+      .single();
+
+    if (error) throw error;
+    return data;
+  }
+
   async createChatMessage(message: Partial<ChatMessage>): Promise<ChatMessage> {
     const { data, error } = await this.supabase
       .from('chats')

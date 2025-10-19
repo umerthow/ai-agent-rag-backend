@@ -516,4 +516,62 @@ function extractAttachments(payload: any): string[] {
   return attachments;
 }
 
+// Import proactive webhook handlers
+import { handleWebhooks } from './proactiveWebhooks';
+
+// Proactive AI webhook endpoints
+webhooks.post('/proactive/gmail', async (c) => {
+  try {
+    const env = getEnv(c);
+    const request = c.req.raw;
+    return await handleWebhooks(request, env);
+  } catch (error) {
+    console.error('Gmail webhook error:', error);
+    return c.json({ error: 'Internal server error' }, 500);
+  }
+});
+
+webhooks.post('/proactive/calendar', async (c) => {
+  try {
+    const env = getEnv(c);
+    const request = c.req.raw;
+    return await handleWebhooks(request, env);
+  } catch (error) {
+    console.error('Calendar webhook error:', error);
+    return c.json({ error: 'Internal server error' }, 500);
+  }
+});
+
+webhooks.post('/proactive/hubspot', async (c) => {
+  try {
+    const env = getEnv(c);
+    const request = c.req.raw;
+    return await handleWebhooks(request, env);
+  } catch (error) {
+    console.error('HubSpot webhook error:', error);
+    return c.json({ error: 'Internal server error' }, 500);
+  }
+});
+
+webhooks.post('/proactive/test', async (c) => {
+  try {
+    const env = getEnv(c);
+    const request = c.req.raw;
+    return await handleWebhooks(request, env);
+  } catch (error) {
+    console.error('Test webhook error:', error);
+    return c.json({ error: 'Internal server error' }, 500);
+  }
+});
+
+// Proactive webhook health check
+webhooks.get('/proactive/health', async (c) => {
+  return c.json({ 
+    status: 'ok', 
+    timestamp: new Date().toISOString(),
+    services: ['gmail', 'calendar', 'hubspot'],
+    proactiveAgent: 'enabled'
+  });
+});
+
 export default webhooks;
