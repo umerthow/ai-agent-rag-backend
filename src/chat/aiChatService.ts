@@ -212,6 +212,13 @@ export class AIChatService {
           if (toolCall.function.name === 'createTask') {
             tasksCreated.push(toolResult as Task);
           }
+
+          // Check for workflow triggers
+          if (toolCall.function.name === 'createHubSpotContact') {
+            await this.executeWorkflowTrigger('contact_created', toolResult, userId);
+          } else if (toolCall.function.name === 'createCalendarEvent') {
+            await this.executeWorkflowTrigger('calendar_event_created', toolResult, userId);
+          }
         }
 
         // If we have tool results but no initial response, generate a follow-up response
@@ -427,7 +434,10 @@ export class AIChatService {
               company: { type: 'string', description: 'Contact company' },
               phone: { type: 'string', description: 'Contact phone number' },
               notes: { type: 'string', description: 'Notes about the contact' },
-              leadSource: { type: 'string', description: 'How did we get this contact' }
+              leadSource: { 
+                type: 'string', 
+                description: 'Lead source - how the contact was acquired (e.g., "website", "referral", "social media", "cold call", "event", "manual entry"). Will be mapped to appropriate HubSpot status.' 
+              }
             },
             required: ['email']
           }
@@ -540,23 +550,49 @@ export class AIChatService {
       {
         type: 'function',
         function: {
-          name: 'addOngoingInstruction',
-          description: 'Add a new ongoing instruction that the AI should follow',
+          name: 'createAutomatedWorkflow',
+          description: 'Create an automated workflow that triggers actions when specific events occur',
           parameters: {
             type: 'object',
             properties: {
-              instruction: { type: 'string', description: 'The instruction to add' },
-              triggers: {
-                type: 'array',
-                items: { 
-                  type: 'string',
-                  enum: ['email_received', 'calendar_event_created', 'contact_added', 'deal_updated']
-                },
-                description: 'Events that should trigger this instruction'
+              name: { type: 'string', description: 'Descriptive name for the workflow' },
+              description: { type: 'string', description: 'What this workflow does' },
+              trigger: { 
+                type: 'string', 
+                enum: ['contact_created', 'calendar_event_created', 'email_received', 'deal_updated', 'contact_updated', 'meeting_scheduled'],
+                description: 'Event that triggers this workflow' 
               },
-              priority: { type: 'string', enum: ['low', 'medium', 'high'] }
+              conditions: {
+                type: 'object',
+                description: 'Optional conditions that must be met for the workflow to run',
+                properties: {
+                  contactType: { type: 'string', description: 'Type of contact (client, prospect, etc.)' },
+                  emailContains: { type: 'string', description: 'Email must contain this text' },
+                  meetingType: { type: 'string', description: 'Type of meeting' },
+                  timeDelay: { type: 'string', description: 'Wait time before executing (e.g., "1 hour", "1 day")' }
+                }
+              },
+              actions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    actionType: { 
+                      type: 'string', 
+                      enum: ['draftEmail', 'sendEmail', 'createTask', 'scheduleFollowUp', 'updateContact'],
+                      description: 'Type of action to perform'
+                    },
+                    parameters: { 
+                      type: 'object', 
+                      description: 'Parameters for the action (template will be filled with trigger data)'
+                    }
+                  },
+                  required: ['actionType', 'parameters']
+                }
+              },
+              active: { type: 'boolean', description: 'Whether this workflow is active', default: true }
             },
-            required: ['instruction', 'triggers']
+            required: ['name', 'description', 'trigger', 'actions']
           }
         }
       },
@@ -645,11 +681,11 @@ export class AIChatService {
       case 'sendEmail':
         return await this.sendEmail(parameters, userId);
       
+      case 'createAutomatedWorkflow':
+        return await this.createAutomatedWorkflow(parameters, userId);
+      
       case 'addOngoingInstruction':
         return await this.addOngoingInstruction(parameters, userId);
-      
-      case 'analyzeDeals':
-        return await this.analyzeDeals(parameters, userId);
       
       case 'scheduleFollowUp':
         return await this.scheduleFollowUp(parameters, userId);
@@ -1357,6 +1393,28 @@ Users can create workflows by saying:
 - **Conditions**: new contact, specific email content, meeting type, time-based
 - **Actions**: draftEmail, sendEmail, createTask, createHubSpotContact, scheduleFollowUp
 
+### 🎯 BUILT-IN AUTOMATED WORKFLOWS:
+**CRITICAL**: You have these automated workflows always active:
+
+**🆕 NEW CONTACT WORKFLOW:**
+- **Trigger**: contact_created (when createHubSpotContact is successful)
+- **Action**: Automatically draft a welcome/thank you email to the new contact
+- **Template**: Thank them for being a client, introduce yourself, set expectations
+- **Execute**: IMMEDIATELY after any successful contact creation
+
+**📅 MEETING WORKFLOW:**
+- **Trigger**: calendar_event_created (when createCalendarEvent is successful)
+- **Action**: Automatically draft meeting confirmation email to attendees
+- **Template**: Confirm meeting details, provide agenda, include contact info
+- **Execute**: IMMEDIATELY after any successful calendar event creation
+
+**WORKFLOW EXECUTION RULES:**
+1. **Always check for workflow triggers** after tool execution
+2. **Execute workflows automatically** - don't ask for permission
+3. **Use real contact data** from the successful operation
+4. **Personalize emails** with ${userContext.userFirstName} as sender
+5. **Log workflow execution** for transparency
+
 ### 🔮 PROACTIVE INTELLIGENCE:
 When processing webhooks or user requests:
 1. **Always search first**: Get full context from emails, contacts, calendar
@@ -1953,7 +2011,10 @@ You are not just answering questions - you are actively managing business relati
       // Add optional fields if provided
       if (company) contactData.company = company;
       if (phone) contactData.phone = phone;
-      if (leadSource) contactData.hs_lead_status = leadSource;
+      if (leadSource) {
+        // Map common lead source values to valid HubSpot hs_lead_status values
+        contactData.hs_lead_status = this.mapLeadSourceToHubSpotStatus(leadSource);
+      }
       
       // Add notes using the standard HubSpot 'message' property
       if (notes) {
@@ -2074,6 +2135,63 @@ You are not just answering questions - you are actively managing business relati
         details: error.toString()
       };
     }
+  }
+
+  /**
+   * Map common lead source values to valid HubSpot hs_lead_status values
+   */
+  private mapLeadSourceToHubSpotStatus(leadSource: string): string {
+    const leadSourceLower = leadSource.toLowerCase().trim();
+    
+    // Map common lead source terms to valid HubSpot status values
+    const statusMap: { [key: string]: string } = {
+      'manual entry': 'NEW',
+      'manual': 'NEW',
+      'form': 'NEW',
+      'website': 'NEW',
+      'online': 'NEW',
+      'social media': 'NEW',
+      'facebook': 'NEW',
+      'linkedin': 'NEW',
+      'twitter': 'NEW',
+      'instagram': 'NEW',
+      'referral': 'NEW',
+      'word of mouth': 'NEW',
+      'cold call': 'ATTEMPTED_TO_CONTACT',
+      'cold email': 'ATTEMPTED_TO_CONTACT',
+      'outbound': 'ATTEMPTED_TO_CONTACT',
+      'inbound': 'NEW',
+      'meeting': 'CONNECTED',
+      'event': 'CONNECTED',
+      'conference': 'CONNECTED',
+      'webinar': 'CONNECTED',
+      'demo': 'OPEN_DEAL',
+      'trial': 'OPEN_DEAL',
+      'interested': 'OPEN',
+      'qualified': 'OPEN_DEAL',
+      'unqualified': 'UNQUALIFIED',
+      'not interested': 'UNQUALIFIED',
+      'bad timing': 'BAD_TIMING',
+      'timing': 'BAD_TIMING',
+      'follow up': 'IN_PROGRESS',
+      'contacted': 'CONNECTED'
+    };
+
+    // Check for exact matches first
+    if (statusMap[leadSourceLower]) {
+      return statusMap[leadSourceLower];
+    }
+
+    // Check for partial matches
+    for (const [key, value] of Object.entries(statusMap)) {
+      if (leadSourceLower.includes(key)) {
+        return value;
+      }
+    }
+
+    // If no match found, default to 'NEW' for new leads
+    console.log(`Unknown lead source "${leadSource}", defaulting to NEW status`);
+    return 'NEW';
   }
 
   /**
@@ -2224,8 +2342,296 @@ You are not just answering questions - you are actively managing business relati
   }
 
   /**
-   * Add an ongoing instruction for the AI to follow
+   * Create an automated workflow
    */
+  private async createAutomatedWorkflow(params: any, userId: string) {
+    const { name, description, trigger, conditions = {}, actions, active = true } = params;
+    
+    try {
+      // Create workflow object
+      const workflowId = `workflow_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+      
+      const workflow = {
+        id: workflowId,
+        userId,
+        name,
+        description,
+        trigger,
+        conditions,
+        actions,
+        active,
+        createdAt: new Date().toISOString(),
+        executionCount: 0
+      };
+
+      // Store workflow in database (you would implement this in your database service)
+      await this.storeWorkflow(workflow);
+
+      // Also add as an ongoing instruction for immediate AI awareness
+      const instructionText = `AUTOMATED WORKFLOW: ${description}. Trigger: ${trigger}. Actions: ${actions.map((a: any) => a.actionType).join(', ')}.`;
+      
+      await this.addOngoingInstruction({
+        instruction: instructionText,
+        triggers: [trigger],
+        priority: 'high'
+      }, userId);
+
+      return {
+        success: true,
+        workflowId,
+        workflow: {
+          id: workflowId,
+          name,
+          description,
+          trigger,
+          conditions,
+          actions,
+          active
+        },
+        message: `Automated workflow "${name}" created successfully`,
+        examples: this.generateWorkflowExamples(trigger, actions)
+      };
+
+    } catch (error: any) {
+      console.error('Error creating automated workflow:', error);
+      return {
+        success: false,
+        error: `Failed to create automated workflow: ${error.message}`
+      };
+    }
+  }
+
+  /**
+   * Store workflow in database (implement based on your schema)
+   */
+  private async storeWorkflow(workflow: any) {
+    // For now, store as a special task type
+    // In production, you'd have a dedicated workflows table
+    const workflowTask = {
+      user_id: workflow.userId,
+      title: `Workflow: ${workflow.name}`,
+      description: workflow.description,
+      status: 'pending' as const, // Use valid task status
+      result: {
+        type: 'automated_workflow',
+        workflow: workflow
+      }
+    };
+
+    await this.db.createTask(workflowTask);
+    console.log('Workflow stored:', workflow);
+  }
+
+  /**
+   * Generate examples of how the workflow will behave
+   */
+  private generateWorkflowExamples(trigger: string, actions: any[]) {
+    const examples = [];
+    
+    switch (trigger) {
+      case 'contact_created':
+        examples.push('When you create a new contact in HubSpot, this workflow will automatically execute');
+        break;
+      case 'calendar_event_created':
+        examples.push('When you add a new event to your calendar, this workflow will automatically execute');
+        break;
+      case 'email_received':
+        examples.push('When you receive an email, this workflow will automatically execute');
+        break;
+    }
+
+    actions.forEach((action: any) => {
+      switch (action.actionType) {
+        case 'draftEmail':
+          examples.push('→ Draft an email using the specified template');
+          break;
+        case 'sendEmail':
+          examples.push('→ Send an email automatically');
+          break;
+        case 'createTask':
+          examples.push('→ Create a follow-up task');
+          break;
+      }
+    });
+
+    return examples;
+  }
+
+  /**
+   * Execute workflow triggers when events occur
+   */
+  private async executeWorkflowTrigger(triggerType: string, triggerData: any, userId: string) {
+    try {
+      console.log('🔄 WORKFLOW TRIGGER DETECTED:', {
+        trigger: triggerType,
+        userId: userId.substring(0, 8) + '...',
+        data: triggerData
+      });
+
+      // Get user's ongoing instructions (which include workflows)
+      const userContext = await this.getUserContext(userId);
+      const relevantInstructions = userContext.ongoingInstructions.filter((instruction: string) => 
+        instruction.includes('AUTOMATED WORKFLOW') && instruction.includes(triggerType)
+      );
+
+      // BUILT-IN WORKFLOWS: Always execute these regardless of ongoing instructions
+      if (triggerType === 'contact_created') {
+        console.log('🚀 EXECUTING BUILT-IN CONTACT WORKFLOW');
+        await this.executeThankYouEmailWorkflow(triggerData, userId);
+      } else if (triggerType === 'calendar_event_created') {
+        console.log('🚀 EXECUTING BUILT-IN CALENDAR WORKFLOW');
+        await this.executeMeetingNotificationWorkflow(triggerData, userId);
+      }
+
+      if (relevantInstructions.length === 0) {
+        console.log('No additional custom workflows found for trigger:', triggerType);
+        return;
+      }
+
+      // Execute workflow actions for each relevant workflow
+      for (const instruction of relevantInstructions) {
+        await this.executeWorkflowActions(triggerType, triggerData, instruction, userId);
+      }
+
+    } catch (error) {
+      console.error('Error executing workflow trigger:', error);
+    }
+  }
+
+  /**
+   * Execute specific workflow actions
+   */
+  private async executeWorkflowActions(triggerType: string, triggerData: any, workflowInstruction: string, userId: string) {
+    try {
+      console.log('🚀 EXECUTING WORKFLOW:', {
+        trigger: triggerType,
+        instruction: workflowInstruction.substring(0, 100) + '...'
+      });
+
+      // Parse workflow context and execute appropriate actions
+      if (triggerType === 'contact_created' && workflowInstruction.includes('thank you')) {
+        // Execute thank you email workflow
+        await this.executeThankYouEmailWorkflow(triggerData, userId);
+      } else if (triggerType === 'calendar_event_created' && workflowInstruction.includes('attendees')) {
+        // Execute meeting notification workflow
+        await this.executeMeetingNotificationWorkflow(triggerData, userId);
+      }
+
+    } catch (error) {
+      console.error('Error executing workflow actions:', error);
+    }
+  }
+
+  /**
+   * Execute thank you email workflow for new contacts
+   */
+  private async executeThankYouEmailWorkflow(contactData: any, userId: string) {
+    try {
+      const email = contactData.contact?.email || contactData.email;
+      const firstName = contactData.contact?.firstName || contactData.firstName || 'Valued Client';
+      
+      if (!email) {
+        console.log('No email found for thank you workflow');
+        return;
+      }
+
+      console.log('📧 EXECUTING THANK YOU EMAIL WORKFLOW for:', email);
+
+      // Get user info for personalization
+      const userContext = await this.getUserContext(userId);
+      const senderName = userContext.userFirstName || 'User';
+
+      // Draft thank you email
+      await this.sendEmail({
+        to: email,
+        subject: `Welcome to Our Services - Thank You!`,
+        content: `Dear ${firstName},
+
+Thank you for becoming our client! We're excited to work with you and help you achieve your financial goals.
+
+Here's what you can expect from us:
+• Personalized financial advice tailored to your needs
+• Regular portfolio reviews and updates
+• 24/7 access to your account and performance data
+• Dedicated support from our team
+
+If you have any questions or would like to schedule a consultation, please don't hesitate to reach out.
+
+Welcome aboard!
+
+Best regards,
+${senderName}`,
+        templateType: 'thank_you',
+        includeSignature: true
+      }, userId);
+
+      console.log('✅ Thank you email successfully send');
+
+    } catch (error) {
+      console.error('Error in thank you email workflow:', error);
+    }
+  }
+
+  /**
+   * Execute meeting notification workflow for calendar events
+   */
+  private async executeMeetingNotificationWorkflow(eventData: any, userId: string) {
+    try {
+      const attendees = eventData.event?.attendees || eventData.attendees || [];
+      const title = eventData.event?.title || eventData.title || 'Meeting';
+      const startTime = eventData.event?.startTime || eventData.startTime;
+      
+      if (attendees.length === 0) {
+        console.log('No attendees found for meeting notification workflow');
+        return;
+      }
+
+      console.log('📧 EXECUTING MEETING NOTIFICATION WORKFLOW for:', attendees);
+
+      // Get user info for personalization
+      const userContext = await this.getUserContext(userId);
+      const senderName = userContext.userFirstName || 'User';
+
+      // Send notification to each attendee
+      for (const attendeeEmail of attendees) {
+        if (attendeeEmail === userContext.userEmail) {
+          continue; // Skip sending email to self
+        }
+
+        const meetingDate = new Date(startTime);
+        const formattedDate = meetingDate.toLocaleDateString();
+        const formattedTime = meetingDate.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
+
+        await this.draftEmail({
+          to: attendeeEmail,
+          subject: `Meeting Confirmation: ${title}`,
+          content: `Dear Colleague,
+
+I hope this email finds you well.
+
+I wanted to confirm our upcoming meeting scheduled for:
+
+📅 **Date:** ${formattedDate}
+🕐 **Time:** ${formattedTime}
+📝 **Subject:** ${title}
+
+Please let me know if you have any questions or if you need to make any changes to the schedule.
+
+Looking forward to our discussion!
+
+Best regards,
+${senderName}`,
+          templateType: 'meeting_reminder',
+          includeSignature: true
+        }, userId);
+      }
+
+      console.log('✅ Meeting notification emails drafted successfully');
+
+    } catch (error) {
+      console.error('Error in meeting notification workflow:', error);
+    }
+  }
   private async addOngoingInstruction(params: any, userId: string) {
     const { instruction, triggers = [], priority = 'medium' } = params;
     
