@@ -1399,14 +1399,16 @@ Users can create workflows by saying:
 **🆕 NEW CONTACT WORKFLOW:**
 - **Trigger**: contact_created (when createHubSpotContact is successful)
 - **Action**: Automatically draft a welcome/thank you email to the new contact
-- **Template**: Thank them for being a client, introduce yourself, set expectations
+- **Template**: "Thank you for being a client! We're excited to work with you and help you achieve your financial goals."
 - **Execute**: IMMEDIATELY after any successful contact creation
+- **Personalization**: Use contact's firstName and ${userContext.userFirstName} as sender
 
-**📅 MEETING WORKFLOW:**
-- **Trigger**: calendar_event_created (when createCalendarEvent is successful)
-- **Action**: Automatically draft meeting confirmation email to attendees
-- **Template**: Confirm meeting details, provide agenda, include contact info
-- **Execute**: IMMEDIATELY after any successful calendar event creation
+**📅 MEETING CONFIRMATION WORKFLOW:**
+- **Trigger**: calendar_event_created (when createCalendarEvent is successful with attendees)
+- **Action**: Automatically draft meeting confirmation emails to all attendees
+- **Template**: Confirm meeting details (date, time, subject), provide agenda context, include sender contact info
+- **Execute**: IMMEDIATELY after any successful calendar event creation with attendees
+- **Personalization**: Use ${userContext.userFirstName} as sender, format date/time properly
 
 **WORKFLOW EXECUTION RULES:**
 1. **Always check for workflow triggers** after tool execution
@@ -1934,7 +1936,7 @@ You are not just answering questions - you are actively managing business relati
         event: calendarEvent,
         message: `Meeting "${title}" scheduled for ${new Date(startTime).toLocaleString()}`,
         calendarLink: calendarEvent.htmlLink || `https://calendar.google.com/calendar/event?eid=${calendarEvent.id}`,
-        attendeesNotified: attendees.length > 0 ? `Invitations sent to ${attendees.join(', ')}` : 'No attendees specified'
+        attendeesNotified: attendees.length > 0 ? `Invitations sent to ${attendees.join(', ')} + confirmation emails will be sent` : 'No attendees specified'
       };
 
     } catch (error: any) {
@@ -2602,7 +2604,7 @@ ${senderName}`,
         const formattedDate = meetingDate.toLocaleDateString();
         const formattedTime = meetingDate.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'});
 
-        await this.draftEmail({
+        await this.sendEmail({
           to: attendeeEmail,
           subject: `Meeting Confirmation: ${title}`,
           content: `Dear Colleague,
@@ -2626,7 +2628,7 @@ ${senderName}`,
         }, userId);
       }
 
-      console.log('✅ Meeting notification emails drafted successfully');
+      console.log('✅ Meeting notification emails sent successfully');
 
     } catch (error) {
       console.error('Error in meeting notification workflow:', error);
