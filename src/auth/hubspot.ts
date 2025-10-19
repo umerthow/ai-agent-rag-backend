@@ -390,4 +390,39 @@ export class HubSpotOAuthService {
 
     return response.json();
   }
+
+  async createNote(accessToken: string, contactId: string, noteBody: string): Promise<any> {
+    const response = await fetch('https://api.hubapi.com/crm/v3/objects/notes', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        properties: {
+          hs_note_body: noteBody,
+        },
+        associations: [
+          {
+            to: {
+              id: contactId
+            },
+            types: [
+              {
+                associationCategory: 'HUBSPOT_DEFINED',
+                associationTypeId: 202 // Contact to Note association
+              }
+            ]
+          }
+        ]
+      }),
+    });
+
+    if (!response.ok) {
+      const error = await response.json();
+      throw new Error(`Failed to create HubSpot note: ${(error as any).message || 'Unknown error'}`);
+    }
+
+    return response.json();
+  }
 }

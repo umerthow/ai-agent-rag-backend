@@ -254,33 +254,7 @@ chat.post('/messages', async (c) => {
   }
 });
 
-// Get chat sessions (conversation groupings)
-chat.get('/sessions', async (c) => {
-  try {
-    const payload = c.get('jwtPayload');
-    
-    // This would require implementing chat sessions in the database
-    // For now, return a placeholder
-    return c.json({
-      sessions: [
-        {
-          id: 'default',
-          title: 'General Chat',
-          lastMessageAt: new Date().toISOString(),
-          messageCount: 0,
-        }
-      ],
-    });
-
-  } catch (error) {
-    return c.json({ 
-      error: { 
-        code: 'SESSION_ERROR', 
-        message: 'Failed to fetch chat sessions' 
-      } 
-    }, 500);
-  }
-});
+// Note: Real sessions endpoint is implemented below
 
 // Create new chat session
 chat.post('/sessions', async (c) => {
@@ -566,6 +540,66 @@ chat.get('/tasks', async (c) => {
       error: { 
         code: 'TASKS_ERROR', 
         message: 'Failed to fetch tasks' 
+      } 
+    }, 500);
+  }
+});
+
+// Get chat sessions
+chat.get('/sessions', async (c) => {
+  try {
+    const payload = c.get('jwtPayload');
+    const db = new DatabaseService(c.env);
+    
+    const sessions = await db.getChatSessions(payload.sub);
+
+    return c.json({
+      success: true,
+      sessions: sessions.map(session => ({
+        id: session.id,
+        title: session.title || 'Untitled Chat',
+        lastMessageAt: session.last_message_at,
+        createdAt: session.created_at
+      }))
+    });
+
+  } catch (error) {
+    console.error('Sessions error:', error);
+    return c.json({ 
+      error: { 
+        code: 'SESSIONS_ERROR', 
+        message: 'Failed to fetch chat sessions' 
+      } 
+    }, 500);
+  }
+});
+
+// Get messages for a specific session
+chat.get('/sessions/:sessionId/messages', async (c) => {
+  try {
+    const payload = c.get('jwtPayload');
+    const sessionId = c.req.param('sessionId');
+    const db = new DatabaseService(c.env);
+
+    const messages = await db.getSessionMessages(sessionId, payload.sub);
+
+    return c.json({
+      success: true,
+      messages: messages.map(msg => ({
+        id: msg.id,
+        role: msg.role,
+        content: msg.message || msg.bot_response,
+        timestamp: msg.created_at,
+        metadata: msg.metadata,
+      }))
+    });
+
+  } catch (error) {
+    console.error('Session messages error:', error);
+    return c.json({ 
+      error: { 
+        code: 'SESSION_MESSAGES_ERROR', 
+        message: 'Failed to fetch session messages' 
       } 
     }, 500);
   }

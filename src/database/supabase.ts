@@ -263,6 +263,29 @@ export class DatabaseService {
     return data || [];
   }
 
+  async getChatSessions(userId: string): Promise<ChatSession[]> {
+    const { data, error } = await this.supabase
+      .from('chat_sessions')
+      .select('*')
+      .eq('user_id', userId)
+      .order('last_message_at', { ascending: false });
+
+    if (error) throw error;
+    return data || [];
+  }
+
+  async getSessionMessages(sessionId: string, userId: string): Promise<ChatMessage[]> {
+    const { data, error } = await this.supabase
+      .from('chats')
+      .select('*')
+      .eq('session_id', sessionId)
+      .eq('user_id', userId)
+      .order('created_at', { ascending: true });
+
+    if (error) throw error;
+    return data || [];
+  }
+
   // Task operations
   async createTask(task: Partial<Task>): Promise<Task> {
     const { data, error } = await this.supabase

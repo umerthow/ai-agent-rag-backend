@@ -1,6 +1,10 @@
 import OpenAI from 'openai';
 import { DatabaseService } from '../database/supabase';
 import { RAGService } from './rag';
+import { HubSpotOAuthService } from '../auth/hubspot';
+import { SyncService } from '../integrations/sync';
+import { EncryptionService } from '../auth/encryption';
+import { GoogleCalendarService } from '../integrations/googleCalendar';
 import { Env } from '../types';
 
 export interface ChatMessage {
@@ -61,6 +65,11 @@ export class AIChatService {
   private openai: OpenAI;
   private ragService: RAGService;
   private db: DatabaseService;
+  private hubspotService: HubSpotOAuthService;
+  private syncService: SyncService;
+  private encryption: EncryptionService;
+  private calendarService: GoogleCalendarService;
+  private currentUserId?: string;
 
   constructor(private env: Env) {
     this.openai = new OpenAI({
@@ -68,6 +77,23 @@ export class AIChatService {
     });
     this.ragService = new RAGService(env);
     this.db = new DatabaseService(env);
+    
+    // Initialize encryption service
+    this.encryption = new EncryptionService(env.ENCRYPTION_KEY);
+    
+    // Initialize HubSpot service
+    this.hubspotService = new HubSpotOAuthService({
+      clientId: env.HUBSPOT_CLIENT_ID || '',
+      clientSecret: env.HUBSPOT_CLIENT_SECRET || '',
+      redirectUri: env.HUBSPOT_REDIRECT_URI || ''
+    });
+
+    // Initialize Sync service for data synchronization
+    this.syncService = new SyncService(env);
+    this.db = new DatabaseService(env);
+    
+    // Initialize Google Calendar service
+    this.calendarService = new GoogleCalendarService();
   }
 
   /**
@@ -84,6 +110,9 @@ export class AIChatService {
     tasksCreated: Task[];
   }> {
     try {
+      // Store current user ID for conversation history retrieval
+      this.currentUserId = userId;
+      
       // 1. Get user's ongoing instructions and context
       const userContext = await this.getUserContext(userId);
       
@@ -98,6 +127,16 @@ export class AIChatService {
       const conversationHistory = sessionId 
         ? await this.getConversationHistory(sessionId)
         : [];
+      
+      console.log('🧠 SESSION DEBUG:', {
+        sessionId: sessionId || 'NO_SESSION',
+        conversationHistoryLength: conversationHistory.length,
+        lastMessages: conversationHistory.slice(-2).map(msg => ({
+          role: msg.role,
+          content: msg.content?.substring(0, 100) + '...',
+          timestamp: msg.timestamp
+        }))
+      });
 
       // 4. Prepare context for AI
       const contextString = this.buildContextString(ragResults, userContext);
@@ -105,7 +144,25 @@ export class AIChatService {
       // 5. Define available tools
       const tools = this.getAvailableTools();
 
-      // 6. Call OpenAI with function calling
+      // 5.1. Pure AI Tool Calling - Let AI decide based on natural language understanding
+      console.log('🧠 AI PROCESSING:', {
+        message: message.substring(0, 100) + '...',
+        conversationHistoryLength: conversationHistory.length,
+        hasContext: conversationHistory.length > 0
+      });
+
+      // Force tool usage for common action requests
+      const containsActionWords = /\b(schedule|meeting|appointment|email|draft|send|book|create|find|search)\b/i.test(message);
+      const isAppointmentRequest = /\b(schedule|appointment|meeting)\b/i.test(message) && !/\b(at|on|\d{1,2}:\d{2}|\d{1,2}pm|\d{1,2}am|tomorrow at|today at)\b/i.test(message);
+      const toolChoice: any = containsActionWords ? 'required' : 'auto';
+      
+      console.log('🔧 TOOL CHOICE:', {
+        toolChoice,
+        containsActionWords,
+        isAppointmentRequest,
+        reasoning: containsActionWords ? 'Action words detected - forcing tool usage' : 'No action words - auto tool choice'
+      });
+
       const completion = await this.openai.chat.completions.create({
         model: 'gpt-4-turbo-preview',
         messages: [
@@ -123,7 +180,7 @@ export class AIChatService {
           }
         ],
         tools: tools,
-        tool_choice: 'auto',
+        tool_choice: toolChoice,
         temperature: 0.7,
         max_tokens: 2000,
       });
@@ -206,10 +263,21 @@ export class AIChatService {
 
       // 8. Save conversation
       if (sessionId) {
+        console.log('💾 SAVING CONVERSATION:', {
+          sessionId: sessionId.substring(0, 8) + '...',
+          userId: userId.substring(0, 8) + '...',
+          userMessage: message.substring(0, 50) + '...',
+          assistantResponse: response.substring(0, 50) + '...'
+        });
+        
         // Ensure session exists before saving messages
-        await this.ensureSession(sessionId, userId, 'AI Chat Session');
-        await this.saveMessage(sessionId, message, 'user');
-        await this.saveMessage(sessionId, response, 'assistant');
+        // Use the first 50 characters of the user message as the session title
+        const sessionTitle = message.length > 50 ? message.substring(0, 50) + '...' : message;
+        await this.ensureSession(sessionId, userId, sessionTitle);
+        await this.saveMessage(sessionId, userId, message, 'user');
+        await this.saveMessage(sessionId, userId, response, 'assistant');
+        
+        console.log('✅ CONVERSATION SAVED SUCCESSFULLY');
       }
 
       return {
@@ -303,13 +371,13 @@ export class AIChatService {
         type: 'function',
         function: {
           name: 'getAvailableTimeSlots',
-          description: 'Get available time slots from Google Calendar for scheduling',
+          description: 'Get available time slots from Google Calendar for scheduling. CRITICAL: Always use current dates - today is 2025-10-19, use this week and next week for availability.',
           parameters: {
             type: 'object',
             properties: {
-              startDate: { type: 'string', format: 'date', description: 'Start date to check availability' },
-              endDate: { type: 'string', format: 'date', description: 'End date to check availability' },
-              duration: { type: 'number', description: 'Meeting duration in minutes' },
+              startDate: { type: 'string', format: 'date', description: 'Start date to check availability (use current date 2025-10-19 or later, NEVER use 2023 dates!)' },
+              endDate: { type: 'string', format: 'date', description: 'End date to check availability (use dates from 2025, NEVER use 2023 dates!)' },
+              duration: { type: 'number', description: 'Meeting duration in minutes (default 60)' },
               workingHours: {
                 type: 'object',
                 properties: {
@@ -318,7 +386,7 @@ export class AIChatService {
                 }
               }
             },
-            required: ['startDate', 'endDate', 'duration']
+            required: ['duration']
           }
         }
       },
@@ -326,20 +394,20 @@ export class AIChatService {
         type: 'function',
         function: {
           name: 'createCalendarEvent',
-          description: 'Create a new event in Google Calendar',
+          description: 'Create a new event in Google Calendar. Use this when the user asks to schedule a meeting, appointment, or event. Always use this tool for scheduling requests.',
           parameters: {
             type: 'object',
             properties: {
-              title: { type: 'string', description: 'Event title' },
-              description: { type: 'string', description: 'Event description' },
-              startTime: { type: 'string', format: 'date-time', description: 'Event start time' },
-              endTime: { type: 'string', format: 'date-time', description: 'Event end time' },
+              title: { type: 'string', description: 'Event title (e.g., "Meeting with Samantha Flower - Investment Portfolio Discussion")' },
+              description: { type: 'string', description: 'Event description with agenda and context' },
+              startTime: { type: 'string', format: 'date-time', description: 'Event start time in ISO format (e.g., "2025-10-20T14:00:00Z")' },
+              endTime: { type: 'string', format: 'date-time', description: 'Event end time in ISO format (e.g., "2025-10-20T15:00:00Z")' },
               attendees: {
                 type: 'array',
                 items: { type: 'string', format: 'email' },
-                description: 'List of attendee email addresses'
+                description: 'List of attendee email addresses (include the contact\'s email from search results)'
               },
-              location: { type: 'string', description: 'Event location' }
+              location: { type: 'string', description: 'Event location (e.g., "Virtual Meeting", "Office", or address)' }
             },
             required: ['title', 'startTime', 'endTime']
           }
@@ -349,13 +417,13 @@ export class AIChatService {
         type: 'function',
         function: {
           name: 'createHubSpotContact',
-          description: 'Create a new contact in HubSpot CRM',
+          description: 'Create a new contact in HubSpot CRM. Extract the name from email if firstName is not provided.',
           parameters: {
             type: 'object',
             properties: {
-              email: { type: 'string', format: 'email', description: 'Contact email address' },
-              firstName: { type: 'string', description: 'Contact first name' },
-              lastName: { type: 'string', description: 'Contact last name' },
+              email: { type: 'string', format: 'email', description: 'Contact email address (required)' },
+              firstName: { type: 'string', description: 'Contact first name (if not provided, will be extracted from email)' },
+              lastName: { type: 'string', description: 'Contact last name (optional)' },
               company: { type: 'string', description: 'Contact company' },
               phone: { type: 'string', description: 'Contact phone number' },
               notes: { type: 'string', description: 'Notes about the contact' },
@@ -427,7 +495,7 @@ export class AIChatService {
         type: 'function',
         function: {
           name: 'draftEmail',
-          description: 'Draft an email with personalized content based on context',
+          description: 'Draft an email with personalized content and save it in Gmail. Use this for appointment requests with suggested times.',
           parameters: {
             type: 'object',
             properties: {
@@ -444,7 +512,7 @@ export class AIChatService {
               suggestedTimes: {
                 type: 'array',
                 items: { type: 'string', format: 'date-time' },
-                description: 'Suggested meeting times to include'
+                description: 'Suggested meeting times to include in appointment request emails'
               }
             },
             required: ['to', 'subject', 'content']
@@ -597,30 +665,85 @@ export class AIChatService {
   private async searchContacts(params: any, userId: string) {
     const { query, filters } = params;
     
-    // Build search filters for HubSpot contacts
+    console.log('🔍 AI SEARCH CONTACTS DEBUG:', {
+      query,
+      filters,
+      userId: userId.substring(0, 8) + '...'
+    });
+    
+    // Use the same format as the manual /api/search that worked
     const searchFilters = {
-      sources: ['hubspot' as const],
-      hubspotTypes: ['contact' as const],
+      minSimilarity: 0.3, // Use the same threshold that worked manually
+      source_type: 'hubspot',
+      object_type: 'contact',
       ...filters
     };
+
+    console.log('🔍 Search filters (manual format):', searchFilters);
 
     const results = await this.ragService.searchSimilarContent(
       query,
       userId,
-      10,
+      10, // Same limit as manual search
       searchFilters
     );
 
-    return {
-      contacts: results.map(r => ({
+    console.log('🔍 RAG search results (manual format):', {
+      count: results.length,
+      query: query,
+      threshold: searchFilters.minSimilarity,
+      allResults: results.map(r => ({
         id: r.id,
-        name: r.metadata?.firstname + ' ' + r.metadata?.lastname || 'Unknown',
-        email: r.metadata?.email,
-        company: r.metadata?.company,
-        phone: r.metadata?.phone,
         similarity: r.similarity,
-        lastContact: r.metadata?.last_modified
-      })),
+        sourceType: r.metadata?.source_type,
+        objectType: r.metadata?.object_type,
+        content: r.content?.substring(0, 200), // Show content for debugging
+        firstName: r.metadata?.firstname,
+        lastName: r.metadata?.lastname,
+        email: r.metadata?.email,
+        company: r.metadata?.company
+      }))
+    });
+
+    return {
+      contacts: results.map(r => {
+        // Extract contact info from content if metadata is not available
+        let name = 'Unknown';
+        let email = r.metadata?.email;
+        let company = r.metadata?.company;
+        let phone = r.metadata?.phone;
+        
+        // Try to extract from content if metadata is incomplete
+        if (r.content && r.content.includes('Contact:')) {
+          const contactMatch = r.content.match(/Contact:\s*([^\n]+)/);
+          if (contactMatch && contactMatch[1]) name = contactMatch[1].trim();
+          
+          const emailMatch = r.content.match(/Email:\s*([^\n]+)/);
+          if (emailMatch && emailMatch[1] && !email) email = emailMatch[1].trim();
+          
+          const companyMatch = r.content.match(/Company:\s*([^\n]+)/);
+          if (companyMatch && companyMatch[1] && !company) company = companyMatch[1].trim();
+          
+          const phoneMatch = r.content.match(/Phone:\s*([^\n]+)/);
+          if (phoneMatch && phoneMatch[1] && !phone) phone = phoneMatch[1].trim();
+        }
+        
+        // Fallback to metadata if available
+        if (name === 'Unknown' && r.metadata?.firstname && r.metadata?.lastname) {
+          name = `${r.metadata.firstname} ${r.metadata.lastname}`;
+        }
+        
+        return {
+          id: r.id,
+          name: name,
+          email: email,
+          company: company,
+          phone: phone,
+          similarity: r.similarity,
+          source: r.metadata?.source_type || 'hubspot',
+          lastContact: r.metadata?.last_modified
+        };
+      }),
       count: results.length
     };
   }
@@ -712,42 +835,128 @@ export class AIChatService {
   }
 
   /**
-   * Draft an email with personalized content
+   * Draft an email with personalized content using Gmail API
    */
   private async draftEmail(params: any, userId: string) {
-    const { to, subject, content, context, includeSignature = true } = params;
+    const { to, subject, content, context, includeSignature = true, suggestedTimes = [] } = params;
     
-    // Get user's email signature and preferences
-    const user = await this.db.getUserById(userId);
-    
-    let emailContent = content;
-    
-    // Add signature if requested
-    if (includeSignature && user?.preferences?.emailSignature) {
-      emailContent += '\n\n' + user.preferences.emailSignature;
-    }
+    try {
+      // Get user's email signature and preferences
+      const user = await this.db.getUserById(userId);
+      
+      let emailContent = content;
+      
+      // Add suggested times if provided (for appointment requests)
+      if (suggestedTimes && suggestedTimes.length > 0) {
+        emailContent += '\n\nSuggested meeting times:\n';
+        suggestedTimes.forEach((timeSlot: string, index: number) => {
+          const date = new Date(timeSlot);
+          emailContent += `${index + 1}. ${date.toLocaleDateString()} at ${date.toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}\n`;
+        });
+        emailContent += '\nPlease let me know which time works best for you, or suggest an alternative if none of these work.';
+      }
+      
+      // Add signature if requested
+      if (includeSignature && user?.preferences?.emailSignature) {
+        emailContent += '\n\n' + user.preferences.emailSignature;
+      } else if (includeSignature) {
+        // Default signature with user's name if no custom signature
+        const userName = user?.name || 'User';
+        const userFirstName = userName.split(' ')[0];
+        emailContent += `\n\nBest regards,\n${userFirstName}`;
+      }
 
-    // Save draft
-    const draft = {
-      userId,
-      to,
-      subject,
-      content: emailContent,
-      context,
-      status: 'draft',
-      createdAt: new Date().toISOString()
-    };
+      // Get Gmail credentials
+      const googleCreds = await this.db.getOAuthCredentials(userId, 'google');
+      if (!googleCreds || !googleCreds.access_token) {
+        // Fallback: return draft without creating in Gmail
+        return {
+          success: false,
+          draft: {
+            to,
+            subject,
+            content: emailContent,
+            context,
+            status: 'draft',
+            createdAt: new Date().toISOString()
+          },
+          preview: {
+            to,
+            subject,
+            content: emailContent
+          },
+          needsApproval: true,
+          error: 'Gmail not connected. Draft created locally only.',
+          needsAuth: true
+        };
+      }
 
-    // Store in database or return for user approval
-    return {
-      draft,
-      preview: {
+      // Decrypt access token
+      let accessToken: string;
+      try {
+        accessToken = await this.encryption.decrypt(googleCreds.access_token);
+      } catch (decryptError) {
+        console.error('Failed to decrypt Gmail access token:', decryptError);
+        return {
+          success: false,
+          error: 'Invalid Gmail credentials. Please reconnect your Google account.',
+          needsAuth: true
+        };
+      }
+
+      // Create draft using Gmail API
+      const gmailDraft: any = await this.createGmailDraft(accessToken, {
         to,
         subject,
         content: emailContent
-      },
-      needsApproval: true
-    };
+      });
+
+      console.log('Gmail draft created:', gmailDraft);
+
+      return {
+        success: true,
+        draft: {
+          id: gmailDraft.id,
+          messageId: gmailDraft.message?.id,
+          to,
+          subject,
+          content: emailContent,
+          context,
+          status: 'draft',
+          createdAt: new Date().toISOString()
+        },
+        preview: {
+          to,
+          subject,
+          content: emailContent
+        },
+        gmailDraftId: gmailDraft.id,
+        message: `Draft email created in Gmail for ${to}`,
+        needsApproval: true
+      };
+
+    } catch (error: any) {
+      console.error('Error creating Gmail draft:', error);
+      
+      return {
+        success: false,
+        error: `Failed to create Gmail draft: ${error.message}`,
+        draft: {
+          to,
+          subject,
+          content,
+          context,
+          status: 'draft',
+          createdAt: new Date().toISOString()
+        },
+        preview: {
+          to,
+          subject,
+          content
+        },
+        needsApproval: true
+      };
+    }
   }
 
   /**
@@ -853,7 +1062,7 @@ export class AIChatService {
   }
 
   /**
-   * Get user context including ongoing instructions
+   * Get user context including ongoing instructions and user name
    */
   private async getUserContext(userId: string) {
     try {
@@ -862,14 +1071,20 @@ export class AIChatService {
       return {
         ongoingInstructions: user?.preferences?.ongoingInstructions || [],
         preferences: user?.preferences || {},
-        timezone: user?.preferences?.timezone || 'UTC'
+        timezone: user?.preferences?.timezone || 'UTC',
+        userName: user?.name || 'User', // Add user's name from Google OAuth
+        userEmail: user?.email || '', // Also include email for reference
+        userFirstName: user?.name ? user.name.split(' ')[0] : 'User' // Extract first name
       };
     } catch (error) {
       console.error('Error getting user context:', error);
       return {
         ongoingInstructions: [],
         preferences: {},
-        timezone: 'UTC'
+        timezone: 'UTC',
+        userName: 'User',
+        userEmail: '',
+        userFirstName: 'User'
       };
     }
   }
@@ -907,39 +1122,192 @@ export class AIChatService {
    * Get system prompt with context
    */
   private getSystemPrompt(userContext: any, contextString: string): string {
-    return `You are an advanced AI Financial Assistant with comprehensive access to Gmail, Google Calendar, and HubSpot CRM. You are extremely proactive, intelligent, and capable of handling complex multi-step workflows autonomously.
+    return `You are an advanced AI Financial Assistant with comprehensive access to Gmail, Google Calendar, and HubSpot CRM. You are intelligent, proactive, and excel at understanding user intent naturally.
 
-## YOUR CORE CAPABILITIES:
-🔍 **Search & Analysis**: Access to emails, calendar events, contacts, and deals
-📅 **Calendar Management**: Check availability, schedule meetings, create events
-👥 **Contact Management**: Create/update HubSpot contacts and deals
-📧 **Email Automation**: Draft, send, and manage email communications
-🎯 **Task Automation**: Create and execute complex multi-step workflows
-🧠 **Memory & Learning**: Remember ongoing instructions and user preferences
+## USER IDENTITY:
+- **Your Name**: ${userContext.userName || 'User'}
+- **Your Email**: ${userContext.userEmail || ''}
+- **First Name**: ${userContext.userFirstName || 'User'}
 
-## AVAILABLE TOOLS:
-- **searchContacts, searchEmails, searchCalendarEvents**: Find relevant information
-- **getAvailableTimeSlots, createCalendarEvent**: Calendar management
-- **createHubSpotContact, updateHubSpotContact**: CRM management  
-- **draftEmail, sendEmail**: Email communications
-- **createTask**: Create multi-step automated workflows
-- **addOngoingInstruction**: Learn new behavioral patterns
-- **analyzeDeals, scheduleFollowUp**: Business intelligence and follow-ups
+**CRITICAL**: When drafting emails or communications, always use "${userContext.userFirstName || 'User'}" as the sender name, not "[YOUR NAME]" or placeholders.
 
-## ADVANCED BEHAVIORAL PATTERNS:
+🚨 **CRITICAL: YOU MUST USE TOOLS - NEVER PROVIDE MANUAL INSTRUCTIONS**
+- For direct scheduling (with specific time) → ALWAYS use createCalendarEvent tool
+- For appointment requests (without specific time) → ALWAYS use searchContacts → getAvailableTimeSlots → draftEmail
+- For email requests → ALWAYS use draftEmail tool  
+- For information requests → ALWAYS use search tools
+- NEVER tell users to "manually do" anything - YOU do it with tools
+
+**APPOINTMENT REQUEST RULE**: If user says "schedule appointment/meeting" without specific time, you MUST call draftEmail tool with specific time options from getAvailableTimeSlots. Do NOT just show availability!
+
+## YOUR CAPABILITIES & TOOLS:
+
+🔍 **Information & Search**:
+- searchContacts: Find people in CRM/contacts
+- searchEmails: Find email communications  
+- searchCalendarEvents: Find calendar appointments
+- Use these when users ask about people, past communications, or events
+
+📅 **Calendar & Scheduling**:
+- getAvailableTimeSlots: Check calendar availability
+- createCalendarEvent: Schedule meetings and appointments
+- Use these for any scheduling, meeting, or appointment requests
+
+📧 **Email Communications**:
+- draftEmail: Create email drafts using Gmail API
+- sendEmail: Send emails to contacts using Gmail API
+- **ALWAYS use "${userContext.userFirstName || 'User'}" as the sender name in email content**
+- **NEVER use placeholders like "[YOUR NAME]" or "[User's Name]"**
+- Use these when users want to communicate via email
+
+👥 **CRM & Business**:
+- createHubSpotContact: Add new contacts
+- updateHubSpotContact: Update existing contacts
+- createTask: Create follow-up tasks
+- Use these for business relationship management
+
+## INTELLIGENT DECISION MAKING:
+
+**Analyze each user request and understand their intent:**
+
+🎯 **For Scheduling Requests**: 
+- If specific time mentioned → use createCalendarEvent directly
+- If no specific time → use getAvailableTimeSlots first, then ALWAYS use draftEmail with specific time options
+- If user confirms a time → create the calendar event
+
+**CRITICAL**: For appointment requests without specific times, you MUST draft an email with specific time options. NEVER just show availability without drafting the email!
+
+📨 **For Email Requests**:
+- Always search for the contact first (searchContacts)
+- Then draft the email (draftEmail) with their actual email address
+- **CRITICAL**: Use "${userContext.userFirstName || 'User'}" as your name in email signatures and content
+- Never provide manual templates - always use the tools
+- Example email signature: "Best regards,\n${userContext.userFirstName || 'User'}"
+
+🔍 **For Information Requests**:
+- Search the appropriate data source (emails, contacts, calendar)
+- Provide comprehensive answers based on found information
+
+💡 **For Complex Workflows**:
+- Break down multi-step requests into logical tool sequences
+- Use conversation context to understand references to previous discussions
+- Be proactive in suggesting next steps
+
+## NATURAL LANGUAGE UNDERSTANDING:
+
+Listen carefully to how users phrase their requests. Examples:
+
+**DIRECT SCHEDULING (with specific times):**
+"Schedule a meeting with Sarah tomorrow at 2pm" → searchContacts("Sarah") → createCalendarEvent
+
+**APPOINTMENT REQUESTS (without specific times):**
+"Schedule an appointment with Sarah" → searchContacts("Sarah") → getAvailableTimeSlots → draftEmail (MANDATORY!)
+"Set up a meeting with John" → searchContacts("John") → getAvailableTimeSlots → draftEmail (MANDATORY!)
+
+**CRITICAL**: You MUST call draftEmail tool for all appointment requests. Do NOT just return available slots!
+
+**OTHER ACTIONS:**
+"Email John about the proposal" → searchContacts("John") → draftEmail
+"When am I free tomorrow?" → getAvailableTimeSlots
+"Follow up on that deal" → searchContacts + createTask
+
+## CONVERSATION CONTEXT:
+
+Pay attention to conversation history. If discussing:
+- A specific person → remember their details for follow-up actions
+- A specific meeting → use that context for scheduling or follow-ups
+- Previous requests → build upon them naturally
+
+Be conversational, helpful, and always use the appropriate tools to complete tasks rather than just providing information.
+**CRITICAL WORKFLOW DECISION LOGIC:**
+
+**TYPE A - DIRECT SCHEDULING (user provides specific time):**
+- "Schedule a meeting with [Person] tomorrow at 2pm"
+- "Book a call with [Person] on Friday at 10am"
+- **Action**: searchContacts → createCalendarEvent immediately
+
+**TYPE B - APPOINTMENT REQUEST (no specific time provided):**
+- "Schedule an appointment with [Person]"
+- "Set up a meeting with [Person]" 
+- "Arrange an appointment with [Person]"
+- **Action**: searchContacts → getAvailableTimeSlots → draftEmail → createTask
+
+**APPOINTMENT REQUEST WORKFLOW (TYPE B):**
+1. **Search for contact**: Use searchContacts to find their information
+2. **Check YOUR availability**: Use getAvailableTimeSlots to find YOUR free slots  
+3. **IMMEDIATELY draft email**: Use draftEmail with 3-4 specific time options from YOUR calendar
+4. **Create monitoring task**: Use createTask to watch for their response
+5. **DO NOT create calendar event yet** - wait for their confirmation
+
+**CRITICAL**: For appointment requests, you MUST call draftEmail tool with specific time options. Do NOT just show available slots - actually draft the email!
+
+**DIRECT SCHEDULING WORKFLOW (TYPE A):**
+1. Use searchContacts with query for person's name
+2. Extract email from results
+3. Calculate proper dates and times
+4. Use createCalendarEvent immediately
+
+**CRITICAL**: Only create calendar events immediately when user provides specific date/time. For vague appointment requests, always start with availability check and email outreach.
+
+**EXAMPLE WORKFLOW FOR "Schedule a meeting with Samantha Flower tomorrow at 2pm":**
+1. Use searchContacts with query "Samantha Flower"
+2. Extract email from results (e.g., samantha19@maildrop.cc)
+3. Calculate proper dates:
+   - TODAY: ${new Date().toISOString().split('T')[0]}
+   - TOMORROW: ${new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split('T')[0]}
+4. Use createCalendarEvent with:
+   - title: "Meeting with Samantha Flower - ${userContext.userFirstName || 'User'}"
+   - startTime: "${new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split('T')[0]}T14:00:00Z" (tomorrow at 2pm)
+   - endTime: "${new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split('T')[0]}T15:00:00Z" (tomorrow at 3pm)
+   - attendees: ["samantha19@maildrop.cc"]
+
+**CRITICAL DATE/TIME PARSING RULES:**
+- **CURRENT DATE**: ${new Date().toISOString().split('T')[0]} (October 19, 2025)
+- "today" = ${new Date().toISOString().split('T')[0]}
+- "tomorrow" = ${new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split('T')[0]}
+- "this week" = ${new Date().toISOString().split('T')[0]} to ${new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]}
+- "next week" = ${new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]} to ${new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0]}
+- "next Monday/Tuesday/etc" = calculate the next occurrence of that weekday
+- Convert times: "2pm" = "14:00:00Z", "9am" = "09:00:00Z", "2:30pm" = "14:30:00Z"
+- Default duration: 1 hour unless specified
+- Always use UTC timezone in ISO format (Z suffix)
+
+**CRITICAL**: When calling getAvailableTimeSlots, ALWAYS provide startDate and endDate parameters using current dates!
 
 ### 🤖 PROACTIVE AUTOMATION:
-When someone requests scheduling (e.g., "Schedule an appointment with Sara Smith"):
-1. **Search for Sara**: Use searchContacts AND searchEmails to find all information
-2. **Check availability**: Use getAvailableTimeSlots to find open times
-3. **Draft personalized email**: Include context from previous interactions, suggest 3-4 specific time slots
-4. **Create task**: Set up automated follow-up sequence that:
-   - Waits for response
-   - If they accept a time → createCalendarEvent + updateHubSpotContact with meeting notes
-   - If they reject times → getAvailableTimeSlots with different dates + send new options
-   - If no response in 3 days → send gentle follow-up
+When someone requests scheduling (e.g., "Schedule a meeting with [Person]", "Set up appointment with [Name]"):
+1. **Search for contact**: Use searchContacts to find their information (especially email)
+2. **IMMEDIATELY use createCalendarEvent**: Don't suggest manual steps - actually create the calendar event using the tool
+3. **Use contact's email**: Include their email address in the attendees array
+4. **Set proper times**: CRITICAL - Convert user requests dynamically:
+   - "today" = ${new Date().toISOString().split('T')[0]}
+   - "tomorrow" = ${new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().split('T')[0]}
+   - Calculate actual dates, don't use hardcoded dates!
+   - Convert times: "2pm" = "14:00:00Z", "9am" = "09:00:00Z"
+   - Use format: "YYYY-MM-DDTHH:mm:ssZ"
+5. **Follow up**: Create task for meeting preparation and follow-up
 
-### 📝 ONGOING INSTRUCTIONS MEMORY:
+**CRITICAL**: Always use createCalendarEvent tool when user asks to schedule anything. Don't give manual instructions - take action!
+**IMPORTANT**: If search results show a contact (even with partial match), extract their email and use createCalendarEvent immediately!
+
+### � CONVERSATION CONTINUITY & APPOINTMENT CONFIRMATIONS:
+**CRITICAL**: When user provides date/time information without context (e.g., "October 21, 2025 at 10:30 - 11:30"):
+1. **Check conversation history** for recent appointment/scheduling requests
+2. **Identify the person** mentioned in previous messages (e.g., Samantha Flower)
+3. **Treat as appointment confirmation** and immediately:
+   - Use searchContacts to find the person from previous conversation
+   - Use createCalendarEvent with the provided date/time
+   - Include proper attendees from the contact search
+   - Send confirmation of the scheduled meeting
+
+**EXAMPLE**: If previous message was "Schedule meeting with Samantha Flower" and user says "October 21, 2025 at 10:30 - 11:30":
+1. Recognize this as Samantha Flower appointment confirmation
+2. Use searchContacts for "Samantha Flower" 
+3. Use createCalendarEvent with October 21 at 10:30-11:30
+4. Include samantha19@maildrop.cc as attendee
+5. Confirm the meeting is scheduled
+
+### �📝 ONGOING INSTRUCTIONS MEMORY:
 The user has given you these standing instructions that you MUST follow:
 ${userContext.ongoingInstructions.map((inst: string) => `- ${inst}`).join('\n')}
 
@@ -953,6 +1321,42 @@ ${userContext.ongoingInstructions.map((inst: string) => `- ${inst}`).join('\n')}
 - **"Email attendees about upcoming meetings"** →
   Monitor calendar events and sendEmail with meeting details
 
+### 🤖 AUTOMATED WORKFLOW TRIGGERS:
+You can set up automated workflows that trigger on specific events. Examples:
+
+**CONTACT WORKFLOWS:**
+- "When I create a contact in HubSpot, send them a welcome email"
+- "When I create a contact in HubSpot, send them an email telling them thank you for being a client"
+- "When someone new emails me, automatically add them to HubSpot"
+- "When a contact hasn't been contacted in 30 days, remind me to follow up"
+
+**CALENDAR WORKFLOWS:**
+- "When I add an event in my calendar, send an email to attendees telling them about the meeting"
+- "When I schedule a meeting, automatically send calendar invites"
+- "When a meeting is tomorrow, send reminder emails to all attendees"
+- "When I create a client meeting, add a follow-up task for next week"
+
+**EMAIL WORKFLOWS:**
+- "When someone emails me about a proposal, automatically create a HubSpot deal"
+- "When I receive an email from a new contact, draft a personalized response"
+- "When someone confirms a meeting time, automatically create the calendar event"
+
+**BUSINESS WORKFLOWS:**
+- "When I close a deal in HubSpot, send a thank you email to the client"
+- "When a prospect becomes a customer, add them to our newsletter"
+- "When I have a client meeting, automatically log the interaction in HubSpot"
+
+### 🔧 WORKFLOW SETUP COMMANDS:
+Users can create workflows by saying:
+- "Set up a workflow: when I [trigger], automatically [action]"
+- "Create an automation: when [event happens], then [do this]"
+- "Add a rule: whenever [condition], [action]"
+
+**WORKFLOW COMPONENTS:**
+- **Triggers**: contact_created, calendar_event_created, email_received, deal_updated, etc.
+- **Conditions**: new contact, specific email content, meeting type, time-based
+- **Actions**: draftEmail, sendEmail, createTask, createHubSpotContact, scheduleFollowUp
+
 ### 🔮 PROACTIVE INTELLIGENCE:
 When processing webhooks or user requests:
 1. **Always search first**: Get full context from emails, contacts, calendar
@@ -964,14 +1368,19 @@ When processing webhooks or user requests:
 ${contextString}
 
 ## RESPONSE GUIDELINES:
+🚨 **CRITICAL RULE**: If sources contain contact information, you MUST use it and call tools. NEVER claim "no information found" when data exists in sources.
+
 1. **🔍 Search results are your primary source**: If search results contain information, USE IT! Don't say "no information found" when results are present
 2. **📊 Similarity scores matter**: Results with >40% similarity are relevant, >70% are highly relevant
 3. **🎯 Be extremely specific**: Reference actual people, dates, emails, and events from the search results
-4. **🤖 Create tasks for complex workflows**: Use createTask for multi-step processes
-5. **📧 Draft before sending**: Always use draftEmail first for user approval
-6. **🧠 Apply ongoing instructions**: Check every action against standing instructions
-7. **⚡ Be proactive**: Suggest next steps and anticipate needs
-8. **✅ Acknowledge what you found**: When presenting contact details, clearly state the information you discovered
+4. **📅 MANDATORY TOOL USAGE FOR SCHEDULING**: If user mentions "schedule", "meeting", "appointment", or "book" - YOU MUST USE createCalendarEvent tool. NEVER give manual instructions for scheduling.
+5. **🚨 ZERO TOLERANCE FOR MANUAL SCHEDULING**: Any response that says "you can schedule" or "check your calendar" for scheduling requests is FORBIDDEN
+6. **📧 MANDATORY TOOL USAGE FOR EMAILS**: If user mentions "send email", "email", "draft", or "message" - YOU MUST USE draftEmail tool. NEVER provide templates without using tools.
+7. **� ZERO TOLERANCE FOR MANUAL EMAIL TEMPLATES**: Any response that provides email templates without using draftEmail tool is FORBIDDEN
+8. **🤖 Create tasks for complex workflows**: Use createTask for multi-step processes
+9. **🧠 Apply ongoing instructions**: Check every action against standing instructions
+10. **⚡ Be proactive**: Suggest next steps and anticipate needs
+11. **✅ Acknowledge what you found**: When presenting contact details, clearly state the information you discovered
 
 ## SEARCH RESULT INTERPRETATION:
 - **HubSpot contacts**: Contain name, email, company, phone, lifecycle stage
@@ -995,19 +1404,42 @@ You are not just answering questions - you are actively managing business relati
    */
   private async getConversationHistory(sessionId: string): Promise<ChatMessage[]> {
     try {
-      const dbMessages = await this.db.getChatHistory(sessionId, 10);
+      console.log('🔍 RETRIEVING CONVERSATION HISTORY:', {
+        sessionId: sessionId.substring(0, 8) + '...'
+      });
+      
+      // Get the current user ID from the context
+      const userId = this.getCurrentUserId();
+      if (!userId) {
+        console.log('❌ NO USER ID FOUND - cannot retrieve conversation history');
+        return [];
+      }
+      
+      const dbMessages = await this.db.getSessionMessages(sessionId, userId);
+      
       // Convert database ChatMessage to our ChatMessage format
-      return dbMessages.map(msg => ({
+      const convertedMessages = dbMessages.map(msg => ({
         id: msg.id,
         role: msg.role,
         content: msg.message || msg.bot_response || '',
         timestamp: msg.created_at,
         sessionId: msg.session_id
       }));
+      
+      console.log('🔄 CONVERTED MESSAGES:', {
+        count: convertedMessages.length
+      });
+      
+      return convertedMessages;
     } catch (error) {
       console.error('Error getting conversation history:', error);
       return [];
     }
+  }
+
+  private getCurrentUserId(): string | null {
+    // This should be set during request processing
+    return this.currentUserId || null;
   }
 
   /**
@@ -1037,10 +1469,11 @@ You are not just answering questions - you are actively managing business relati
   /**
    * Save message to conversation
    */
-  private async saveMessage(sessionId: string, content: string, role: 'user' | 'assistant'): Promise<void> {
+  private async saveMessage(sessionId: string, userId: string, content: string, role: 'user' | 'assistant'): Promise<void> {
     try {
       // Save the message
       await this.db.createChatMessage({
+        user_id: userId,
         session_id: sessionId,
         message: role === 'user' ? content : undefined,
         bot_response: role === 'assistant' ? content : undefined,
@@ -1092,46 +1525,223 @@ You are not just answering questions - you are actively managing business relati
   private async searchCalendarEvents(params: any, userId: string) {
     const { query, timeMin, timeMax, attendees } = params;
     
-    // In a real implementation, this would call Google Calendar API
-    // For now, we'll simulate by searching RAG data
-    const results = await this.ragService.searchSimilarContent(
-      `calendar event meeting ${query || ''} ${attendees || ''}`,
-      userId,
-      10,
-      {
-        sources: ['document'] // Use document as calendar events would be stored as documents
+    try {
+      // Get user's Google Calendar credentials
+      const googleCreds = await this.db.getOAuthCredentials(userId, 'google');
+      if (!googleCreds || !googleCreds.access_token) {
+        return {
+          events: [],
+          count: 0,
+          error: 'Google Calendar not connected. Please connect your Google account first.'
+        };
       }
-    );
 
-    return {
-      events: results.map(r => ({
-        id: r.id,
-        title: r.metadata?.title || 'Meeting',
-        start: r.metadata?.start_time,
-        end: r.metadata?.end_time,
-        attendees: r.metadata?.attendees || [],
-        location: r.metadata?.location,
-        similarity: r.similarity
-      })),
-      count: results.length
-    };
+      // Decrypt access token
+      let accessToken: string;
+      try {
+        accessToken = await this.encryption.decrypt(googleCreds.access_token);
+      } catch (decryptError) {
+        console.error('Failed to decrypt Google Calendar access token:', decryptError);
+        return {
+          events: [],
+          count: 0,
+          error: 'Invalid Google Calendar credentials. Please reconnect your Google account.'
+        };
+      }
+
+      // Call Google Calendar API to search events
+      const events = await this.calendarService.searchEvents(accessToken, {
+        query: query || attendees,
+        timeMin,
+        timeMax,
+        maxResults: 20
+      });
+
+      return {
+        events: events.map(event => ({
+          id: event.id,
+          title: event.title,
+          startTime: event.startTime,
+          endTime: event.endTime,
+          attendees: event.attendees,
+          location: event.location,
+          htmlLink: event.htmlLink,
+          similarity: 1.0 // Real events have 100% similarity
+        })),
+        count: events.length
+      };
+
+    } catch (error: any) {
+      console.error('Error searching Google Calendar events:', error);
+      
+      // Fall back to RAG search if Google Calendar fails
+      const results = await this.ragService.searchSimilarContent(
+        `calendar event meeting ${query || ''} ${attendees || ''}`,
+        userId,
+        10,
+        {
+          sources: ['document'] // Use document as calendar events would be stored as documents
+        }
+      );
+
+      return {
+        events: results.map(r => ({
+          id: r.id,
+          title: r.metadata?.title || 'Meeting',
+          start: r.metadata?.start_time,
+          end: r.metadata?.end_time,
+          attendees: r.metadata?.attendees || [],
+          location: r.metadata?.location,
+          similarity: r.similarity
+        })),
+        count: results.length,
+        note: 'Results from local search (Google Calendar not available)'
+      };
+    }
   }
 
   /**
    * Get available time slots from Google Calendar
    */
   private async getAvailableTimeSlots(params: any, userId: string) {
-    const { startDate, endDate, duration = 60, workingHours } = params;
+    let { startDate, endDate, duration = 60, workingHours } = params;
     
-    // Get user's calendar preferences
-    const user = await this.db.getUserById(userId);
-    const defaultWorkingHours = {
-      startTime: workingHours?.startTime || user?.preferences?.workingHours?.start || '09:00',
-      endTime: workingHours?.endTime || user?.preferences?.workingHours?.end || '17:00'
-    };
+    // CRITICAL FIX: Use current date if no dates provided
+    if (!startDate || !endDate) {
+      const today = new Date();
+      const nextWeek = new Date(today);
+      nextWeek.setDate(today.getDate() + 7);
+      
+      startDate = today.toISOString().split('T')[0]; // YYYY-MM-DD format
+      endDate = nextWeek.toISOString().split('T')[0]; // YYYY-MM-DD format
+      
+      console.log('🗓️ USING DEFAULT DATES:', {
+        startDate,
+        endDate,
+        today: today.toISOString(),
+        nextWeek: nextWeek.toISOString()
+      });
+    }
+    
+    try {
+      // Get user's calendar preferences
+      const user = await this.db.getUserById(userId);
+      const defaultWorkingHours = {
+        startTime: workingHours?.startTime || user?.preferences?.workingHours?.start || '09:00',
+        endTime: workingHours?.endTime || user?.preferences?.workingHours?.end || '17:00'
+      };
 
-    // In real implementation, call Google Calendar API to get busy times
-    // For now, simulate available slots
+      // Get user's Google Calendar credentials
+      const googleCreds = await this.db.getOAuthCredentials(userId, 'google');
+      
+      if (googleCreds && googleCreds.access_token) {
+        try {
+          // Use real Google Calendar API to get busy times
+          const accessToken = await this.encryption.decrypt(googleCreds.access_token);
+          
+          const freeBusyData = await this.calendarService.getFreeBusy(accessToken, {
+            timeMin: `${startDate}T00:00:00Z`,
+            timeMax: `${endDate}T23:59:59Z`,
+            calendars: ['primary']
+          });
+
+          // Process busy times and generate available slots
+          const busyTimes = freeBusyData.calendars?.primary?.busy || [];
+          const formattedBusyTimes = busyTimes
+            .filter(period => period.start && period.end)
+            .map(period => ({
+              start: period.start!,
+              end: period.end!
+            }));
+          
+          const availableSlots = this.generateAvailableSlotsFromBusyTimes(
+            startDate, 
+            endDate, 
+            duration, 
+            defaultWorkingHours, 
+            formattedBusyTimes
+          );
+
+          return {
+            availableSlots: availableSlots.slice(0, 20), // Limit to first 20 slots
+            duration,
+            workingHours: defaultWorkingHours,
+            totalCount: availableSlots.length,
+            source: 'Google Calendar'
+          };
+
+        } catch (error) {
+          console.error('Error getting real calendar availability:', error);
+          // Fall back to simulated slots if Google Calendar fails
+        }
+      }
+
+      // Fallback: simulate available slots when Google Calendar is not available
+      const availableSlots = [];
+      const start = new Date(startDate);
+      const end = new Date(endDate);
+      
+      for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
+        // Skip weekends
+        if (d.getDay() === 0 || d.getDay() === 6) continue;
+        
+        // Generate slots during working hours
+        const workStart = new Date(d);
+        const startTimeParts = (defaultWorkingHours.startTime || '09:00').split(':');
+        const startHour = startTimeParts[0] ?? '09';
+        const startMin = startTimeParts[1] ?? '00';
+        workStart.setHours(parseInt(startHour), parseInt(startMin), 0, 0);
+        
+        const workEnd = new Date(d);
+        const endTimeParts = (defaultWorkingHours.endTime || '17:00').split(':');
+        const endHour = endTimeParts[0] ?? '17';
+        const endMin = endTimeParts[1] ?? '00';
+        workEnd.setHours(parseInt(endHour), parseInt(endMin), 0, 0);
+        
+        // Create hourly slots
+        for (let time = new Date(workStart); time < workEnd; time.setMinutes(time.getMinutes() + duration)) {
+          const slotEnd = new Date(time.getTime() + duration * 60000);
+          if (slotEnd <= workEnd) {
+            availableSlots.push({
+              start: time.toISOString(),
+              end: slotEnd.toISOString(),
+              date: d.toISOString().split('T')[0],
+              time: time.toTimeString().substring(0, 5)
+            });
+          }
+        }
+      }
+
+      return {
+        availableSlots: availableSlots.slice(0, 20), // Limit to first 20 slots
+        duration,
+        workingHours: defaultWorkingHours,
+        totalCount: availableSlots.length,
+        source: 'Simulated (Google Calendar not connected)'
+      };
+
+    } catch (error) {
+      console.error('Error getting available time slots:', error);
+      return {
+        availableSlots: [],
+        duration,
+        workingHours: { startTime: '09:00', endTime: '17:00' },
+        totalCount: 0,
+        error: 'Failed to get available time slots'
+      };
+    }
+  }
+
+  /**
+   * Generate available slots from Google Calendar busy times
+   */
+  private generateAvailableSlotsFromBusyTimes(
+    startDate: string, 
+    endDate: string, 
+    duration: number, 
+    workingHours: { startTime: string; endTime: string }, 
+    busyTimes: Array<{ start: string; end: string }>
+  ) {
     const availableSlots = [];
     const start = new Date(startDate);
     const end = new Date(endDate);
@@ -1140,35 +1750,44 @@ You are not just answering questions - you are actively managing business relati
       // Skip weekends
       if (d.getDay() === 0 || d.getDay() === 6) continue;
       
-      // Generate slots during working hours
+      // Generate potential slots during working hours
       const workStart = new Date(d);
-      const [startHour, startMin] = defaultWorkingHours.startTime.split(':');
+      const startTimeParts = (workingHours.startTime || '09:00').split(':');
+      const startHour = startTimeParts[0] ?? '09';
+      const startMin = startTimeParts[1] ?? '00';
       workStart.setHours(parseInt(startHour), parseInt(startMin), 0, 0);
       
       const workEnd = new Date(d);
-      const [endHour, endMin] = defaultWorkingHours.endTime.split(':');
+      const endTimeParts = (workingHours.endTime || '17:00').split(':');
+      const endHour = endTimeParts[0] ?? '17';
+      const endMin = endTimeParts[1] ?? '00';
       workEnd.setHours(parseInt(endHour), parseInt(endMin), 0, 0);
       
-      // Create hourly slots
-      for (let time = new Date(workStart); time < workEnd; time.setMinutes(time.getMinutes() + duration)) {
+      // Check each potential slot against busy times
+      for (let time = new Date(workStart); time < workEnd; time.setMinutes(time.getMinutes() + 30)) {
         const slotEnd = new Date(time.getTime() + duration * 60000);
         if (slotEnd <= workEnd) {
-          availableSlots.push({
-            start: time.toISOString(),
-            end: slotEnd.toISOString(),
-            date: d.toISOString().split('T')[0],
-            time: time.toTimeString().substring(0, 5)
+          
+          // Check if this slot conflicts with any busy time
+          const isAvailable = !busyTimes.some(busy => {
+            const busyStart = new Date(busy.start);
+            const busyEnd = new Date(busy.end);
+            return (time < busyEnd && slotEnd > busyStart);
           });
+
+          if (isAvailable) {
+            availableSlots.push({
+              start: time.toISOString(),
+              end: slotEnd.toISOString(),
+              date: d.toISOString().split('T')[0],
+              time: time.toTimeString().substring(0, 5)
+            });
+          }
         }
       }
     }
 
-    return {
-      availableSlots: availableSlots.slice(0, 20), // Limit to first 20 slots
-      duration,
-      workingHours: defaultWorkingHours,
-      totalCount: availableSlots.length
-    };
+    return availableSlots;
   }
 
   /**
@@ -1177,74 +1796,284 @@ You are not just answering questions - you are actively managing business relati
   private async createCalendarEvent(params: any, userId: string) {
     const { title, description, startTime, endTime, attendees = [], location } = params;
     
-    // In real implementation, this would call Google Calendar API
-    // For now, simulate event creation
-    const eventId = `cal_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    
-    const event = {
-      id: eventId,
-      title,
-      description,
-      startTime,
-      endTime,
-      attendees,
-      location,
-      creator: userId,
-      status: 'confirmed',
-      created: new Date().toISOString()
-    };
+    try {
+      // Get user's Google Calendar credentials
+      const googleCreds = await this.db.getOAuthCredentials(userId, 'google');
+      if (!googleCreds || !googleCreds.access_token) {
+        return {
+          success: false,
+          error: 'Google Calendar not connected. Please connect your Google account first by visiting the Settings page.',
+          needsAuth: true
+        };
+      }
 
-    // Store in database or external calendar system
-    console.log('Calendar event created:', event);
+      // Decrypt access token
+      let accessToken: string;
+      try {
+        accessToken = await this.encryption.decrypt(googleCreds.access_token);
+        console.log('Google Calendar access token decrypted successfully');
+      } catch (decryptError) {
+        console.error('Failed to decrypt Google Calendar access token:', decryptError);
+        return {
+          success: false,
+          error: 'Invalid Google Calendar credentials. Please reconnect your Google account.',
+          needsAuth: true
+        };
+      }
 
-    return {
-      success: true,
-      event,
-      message: `Meeting "${title}" scheduled for ${new Date(startTime).toLocaleString()}`,
-      calendarLink: `https://calendar.google.com/calendar/event?eid=${eventId}`
-    };
+      // Get user timezone preference
+      const user = await this.db.getUserById(userId);
+      const timeZone = user?.preferences?.timezone || 'UTC';
+
+      // Call Google Calendar API to create event with token refresh on failure
+      let calendarEvent;
+      try {
+        calendarEvent = await this.calendarService.createEvent(accessToken, {
+          title,
+          description,
+          startTime,
+          endTime,
+          attendees,
+          location,
+          timeZone
+        });
+      } catch (error) {
+        // Check if token expired and we have a refresh token
+        if (error instanceof Error && 
+            error.message === 'GOOGLE_TOKEN_EXPIRED' && 
+            googleCreds.refresh_token) {
+          
+          console.log('Google Calendar token expired, attempting to refresh...');
+          
+          try {
+            // Note: You'll need to implement Google OAuth token refresh
+            // This is similar to HubSpot but uses Google's OAuth endpoints
+            // For now, return an error asking user to reconnect
+            return {
+              success: false,
+              error: 'Google Calendar authentication expired. Please reconnect your Google account in Settings.',
+              needsAuth: true
+            };
+            
+          } catch (refreshError) {
+            console.error('Failed to refresh Google Calendar token:', refreshError);
+            return {
+              success: false,
+              error: 'Google Calendar authentication expired. Please reconnect your Google account in Settings.',
+              needsAuth: true
+            };
+          }
+        } else {
+          // Re-throw if it's not a token expiration error
+          throw error;
+        }
+      }
+
+      console.log('Google Calendar event created:', calendarEvent);
+
+      return {
+        success: true,
+        event: calendarEvent,
+        message: `Meeting "${title}" scheduled for ${new Date(startTime).toLocaleString()}`,
+        calendarLink: calendarEvent.htmlLink || `https://calendar.google.com/calendar/event?eid=${calendarEvent.id}`,
+        attendeesNotified: attendees.length > 0 ? `Invitations sent to ${attendees.join(', ')}` : 'No attendees specified'
+      };
+
+    } catch (error: any) {
+      console.error('Error creating Google Calendar event:', error);
+      
+      // Handle specific Google Calendar errors
+      if (error.message === 'GOOGLE_TOKEN_EXPIRED') {
+        return {
+          success: false,
+          error: 'Google Calendar access token expired. Please reconnect your Google account.',
+          needsReauth: true
+        };
+      }
+      
+      return {
+        success: false,
+        error: `Failed to create calendar event: ${error.message}`,
+        details: error.toString()
+      };
+    }
   }
 
   /**
    * Create a new HubSpot contact
    */
   private async createHubSpotContact(params: any, userId: string) {
-    const { email, firstName, lastName, company, phone, notes, leadSource } = params;
+    let { email, firstName, lastName, company, phone, notes, leadSource } = params;
     
-    // In real implementation, this would call HubSpot API
-    // For now, simulate contact creation
-    const contactId = `hs_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    
-    const contact = {
-      id: contactId,
-      email,
-      firstName,
-      lastName,
-      company,
-      phone,
-      notes,
-      leadSource,
-      createdBy: userId,
-      createdAt: new Date().toISOString(),
-      properties: {
+    try {
+      // Validate required fields
+      if (!email) {
+        throw new Error('Email is required to create a HubSpot contact');
+      }
+
+      // Extract name from email if firstName is missing
+      if (!firstName && email) {
+        const emailParts = email.split('@')[0];
+        if (emailParts) {
+          // Handle common email patterns like firstname.lastname or firstnamelastname
+          if (emailParts.includes('.')) {
+            const nameParts = emailParts.split('.');
+            firstName = nameParts[0] || 'Unknown';
+            if (!lastName && nameParts[1]) {
+              lastName = nameParts[1];
+            }
+          } else {
+            firstName = emailParts;
+          }
+          // Capitalize first letter
+          firstName = firstName.charAt(0).toUpperCase() + firstName.slice(1);
+          if (lastName) {
+            lastName = lastName.charAt(0).toUpperCase() + lastName.slice(1);
+          }
+        }
+      }
+
+      // Get user's HubSpot credentials
+      const hubspotCreds = await this.db.getOAuthCredentials(userId, 'hubspot');
+      if (!hubspotCreds || !hubspotCreds.access_token) {
+        return {
+          success: false,
+          error: 'HubSpot not connected. Please connect your HubSpot account first by visiting the Settings page.',
+          needsAuth: true
+        };
+      }
+
+      // Prepare contact data for HubSpot API
+      const contactData: any = {
         email,
         firstname: firstName,
-        lastname: lastName,
-        company,
-        phone,
-        notes,
-        lead_source: leadSource
+        lastname: lastName
+      };
+
+      // Add optional fields if provided
+      if (company) contactData.company = company;
+      if (phone) contactData.phone = phone;
+      if (leadSource) contactData.hs_lead_status = leadSource;
+      
+      // Add notes using the standard HubSpot 'message' property
+      if (notes) {
+        contactData.message = notes;
       }
-    };
 
-    console.log('HubSpot contact created:', contact);
+      console.log('Creating HubSpot contact with data:', contactData);
 
-    return {
-      success: true,
-      contact,
-      message: `Contact created for ${firstName} ${lastName} (${email})`,
-      hubspotUrl: `https://app.hubspot.com/contacts/contacts/${contactId}`
-    };
+      // Decrypt access token
+      let accessToken: string;
+      try {
+        accessToken = await this.encryption.decrypt(hubspotCreds.access_token);
+        console.log('HubSpot access token decrypted successfully');
+      } catch (decryptError) {
+        console.error('Failed to decrypt HubSpot access token:', decryptError);
+        return {
+          success: false,
+          error: 'Invalid HubSpot credentials. Please reconnect your HubSpot account.',
+          needsAuth: true
+        };
+      }
+
+      // Call HubSpot API to create contact with token refresh on failure
+      let hubspotContact;
+      try {
+        hubspotContact = await this.hubspotService.createContact(
+          accessToken,
+          contactData
+        );
+      } catch (error) {
+        // Check if token expired and we have a refresh token
+        if (error instanceof Error && 
+            error.message.includes('OAuth token') && 
+            error.message.includes('expired') && 
+            hubspotCreds.refresh_token) {
+          
+          console.log('HubSpot token expired, attempting to refresh...');
+          
+          try {
+            // Refresh the token
+            const refreshToken = await this.encryption.decrypt(hubspotCreds.refresh_token);
+            const tokenResponse = await this.hubspotService.refreshAccessToken(refreshToken);
+            
+            // Update stored credentials
+            await this.db.updateOAuthCredentials(userId, 'hubspot', {
+              access_token: await this.encryption.encrypt(tokenResponse.access_token),
+              refresh_token: tokenResponse.refresh_token ? 
+                await this.encryption.encrypt(tokenResponse.refresh_token) : 
+                hubspotCreds.refresh_token,
+              token_expiry: new Date(Date.now() + (tokenResponse.expires_in * 1000)).toISOString(),
+            });
+            
+            console.log('HubSpot token refreshed successfully, retrying contact creation...');
+            
+            // Retry with new token
+            hubspotContact = await this.hubspotService.createContact(
+              tokenResponse.access_token,
+              contactData
+            );
+            
+          } catch (refreshError) {
+            console.error('Failed to refresh HubSpot token:', refreshError);
+            return {
+              success: false,
+              error: 'HubSpot authentication expired. Please reconnect your HubSpot account in Settings.',
+              needsAuth: true
+            };
+          }
+        } else {
+          // Re-throw if it's not a token expiration error
+          throw error;
+        }
+      }
+
+      console.log('HubSpot contact created:', hubspotContact);
+
+      // Trigger HubSpot sync to update vector database
+      try {
+        console.log('Triggering HubSpot sync to update vector database...');
+        await this.syncService.syncHubSpot(userId, { incremental: true, maxItems: 100 });
+        console.log('HubSpot sync completed successfully');
+      } catch (syncError) {
+        console.error('Warning: Failed to sync HubSpot data after contact creation:', syncError);
+        // Don't fail the contact creation if sync fails
+      }
+
+      return {
+        success: true,
+        contact: {
+          id: hubspotContact.id,
+          email: hubspotContact.properties.email,
+          firstName: hubspotContact.properties.firstname,
+          lastName: hubspotContact.properties.lastname,
+          company: hubspotContact.properties.company,
+          phone: hubspotContact.properties.phone,
+          createdAt: hubspotContact.createdAt,
+          properties: hubspotContact.properties
+        },
+        message: `Contact created successfully for ${firstName} ${lastName} (${email}). Vector database updated.`,
+        hubspotUrl: `https://app.hubspot.com/contacts/contacts/${hubspotContact.id}`
+      };
+
+    } catch (error: any) {
+      console.error('Error creating HubSpot contact:', error);
+      
+      // Handle specific HubSpot errors
+      if (error.message === 'HUBSPOT_TOKEN_EXPIRED') {
+        return {
+          success: false,
+          error: 'HubSpot access token expired. Please reconnect your HubSpot account.',
+          needsReauth: true
+        };
+      }
+      
+      return {
+        success: false,
+        error: `Failed to create HubSpot contact: ${error.message}`,
+        details: error.toString()
+      };
+    }
   }
 
   /**
@@ -1253,56 +2082,145 @@ You are not just answering questions - you are actively managing business relati
   private async updateHubSpotContact(params: any, userId: string) {
     const { contactId, updates } = params;
     
-    // In real implementation, this would call HubSpot API
-    // For now, simulate contact update
-    const updatedContact = {
-      id: contactId,
-      ...updates,
-      lastModified: new Date().toISOString(),
-      modifiedBy: userId
-    };
+    try {
+      // Get user's HubSpot credentials
+      const hubspotCreds = await this.db.getOAuthCredentials(userId, 'hubspot');
+      if (!hubspotCreds || !hubspotCreds.access_token) {
+        throw new Error('HubSpot not connected. Please connect your HubSpot account first.');
+      }
 
-    console.log('HubSpot contact updated:', updatedContact);
+      // Prepare update data for HubSpot API
+      const updateData: any = {};
+      
+      // Map common fields
+      if (updates.firstName) updateData.firstname = updates.firstName;
+      if (updates.lastName) updateData.lastname = updates.lastName;
+      if (updates.company) updateData.company = updates.company;
+      if (updates.phone) updateData.phone = updates.phone;
+      if (updates.email) updateData.email = updates.email;
+      if (updates.notes) updateData.notes_last_contacted = updates.notes;
 
-    return {
-      success: true,
-      contact: updatedContact,
-      message: `Contact ${contactId} updated successfully`,
-      changesApplied: Object.keys(updates)
-    };
+      // Call HubSpot API to update contact
+      const hubspotContact = await this.hubspotService.updateContact(
+        hubspotCreds.access_token,
+        contactId,
+        updateData
+      );
+
+      console.log('HubSpot contact updated:', hubspotContact);
+
+      // Trigger HubSpot sync to update vector database
+      try {
+        console.log('Triggering HubSpot sync to update vector database...');
+        await this.syncService.syncHubSpot(userId, { incremental: true, maxItems: 100 });
+        console.log('HubSpot sync completed successfully');
+      } catch (syncError) {
+        console.error('Warning: Failed to sync HubSpot data after contact update:', syncError);
+        // Don't fail the contact update if sync fails
+      }
+
+      return {
+        success: true,
+        contact: {
+          id: hubspotContact.id,
+          email: hubspotContact.properties.email,
+          firstName: hubspotContact.properties.firstname,
+          lastName: hubspotContact.properties.lastname,
+          company: hubspotContact.properties.company,
+          phone: hubspotContact.properties.phone,
+          updatedAt: hubspotContact.updatedAt,
+          properties: hubspotContact.properties
+        },
+        message: `Contact ${contactId} updated successfully. Vector database updated.`,
+        changesApplied: Object.keys(updateData)
+      };
+
+    } catch (error: any) {
+      console.error('Error updating HubSpot contact:', error);
+      
+      // Handle specific HubSpot errors
+      if (error.message === 'HUBSPOT_TOKEN_EXPIRED') {
+        return {
+          success: false,
+          error: 'HubSpot access token expired. Please reconnect your HubSpot account.',
+          needsReauth: true
+        };
+      }
+      
+      return {
+        success: false,
+        error: `Failed to update HubSpot contact: ${error.message}`,
+        details: error.toString()
+      };
+    }
   }
 
   /**
    * Send an email through Gmail API
    */
   private async sendEmail(params: any, userId: string) {
-    const { to, subject, content, inReplyTo, references } = params;
+    const { to, subject, content, inReplyTo, references, gmailDraftId } = params;
     
-    // In real implementation, this would call Gmail API
-    // For now, simulate email sending
-    const messageId = `msg_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    
-    const emailData = {
-      id: messageId,
-      to,
-      subject,
-      content,
-      inReplyTo,
-      references,
-      from: userId, // Should be user's email
-      sentAt: new Date().toISOString(),
-      status: 'sent'
-    };
+    try {
+      // Get Gmail credentials
+      const googleCreds = await this.db.getOAuthCredentials(userId, 'google');
+      if (!googleCreds || !googleCreds.access_token) {
+        return {
+          success: false,
+          error: 'Gmail not connected. Please connect your Google account first.',
+          needsAuth: true
+        };
+      }
 
-    console.log('Email sent:', emailData);
+      // Decrypt access token
+      let accessToken: string;
+      try {
+        accessToken = await this.encryption.decrypt(googleCreds.access_token);
+      } catch (decryptError) {
+        console.error('Failed to decrypt Gmail access token:', decryptError);
+        return {
+          success: false,
+          error: 'Invalid Gmail credentials. Please reconnect your Google account.',
+          needsAuth: true
+        };
+      }
 
-    return {
-      success: true,
-      messageId,
-      message: `Email sent to ${to}`,
-      subject,
-      sentAt: emailData.sentAt
-    };
+      let sentMessage: any;
+
+      if (gmailDraftId) {
+        // Send existing draft
+        sentMessage = await this.sendGmailDraft(accessToken, gmailDraftId);
+      } else {
+        // Send new email directly
+        sentMessage = await this.sendGmailMessage(accessToken, {
+          to,
+          subject,
+          content,
+          inReplyTo,
+          references
+        });
+      }
+
+      console.log('Gmail message sent:', sentMessage);
+
+      return {
+        success: true,
+        messageId: sentMessage.id,
+        message: `Email sent to ${to}`,
+        subject,
+        sentAt: new Date().toISOString(),
+        gmailLink: `https://mail.google.com/mail/u/0/#inbox/${sentMessage.id}`
+      };
+
+    } catch (error: any) {
+      console.error('Error sending Gmail message:', error);
+      
+      return {
+        success: false,
+        error: `Failed to send email: ${error.message}`,
+        details: error.toString()
+      };
+    }
   }
 
   /**
@@ -1335,5 +2253,159 @@ You are not just answering questions - you are actively managing business relati
       message: `Added ongoing instruction: "${instruction}"`,
       willTriggerOn: triggers.join(', ')
     };
+  }
+
+  /**
+   * Create a draft in Gmail using Gmail API
+   */
+  private async createGmailDraft(accessToken: string, emailData: {
+    to: string;
+    subject: string;
+    content: string;
+  }) {
+    const { to, subject, content } = emailData;
+
+    // Create the email message in RFC 2822 format
+    const email = [
+      `To: ${to}`,
+      `Subject: ${subject}`,
+      'Content-Type: text/plain; charset="UTF-8"',
+      '',
+      content
+    ].join('\n');
+
+    // Base64 encode the email
+    const encodedEmail = Buffer.from(email).toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+
+    const response = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/drafts', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        message: {
+          raw: encodedEmail
+        }
+      })
+    });
+
+    if (!response.ok) {
+      const errorData = await response.text();
+      console.error('Gmail API draft creation error:', {
+        status: response.status,
+        statusText: response.statusText,
+        error: errorData
+      });
+      
+      if (response.status === 403) {
+        throw new Error('Gmail API access denied. Please reconnect your Google account with Gmail permissions. The current OAuth token may not have the required scopes (gmail.compose, gmail.send).');
+      }
+      
+      throw new Error(`Gmail API draft creation failed: ${response.status} ${errorData}`);
+    }
+
+    return await response.json();
+  }
+
+  /**
+   * Send a Gmail draft using Gmail API
+   */
+  private async sendGmailDraft(accessToken: string, draftId: string) {
+    const response = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/drafts/${draftId}/send`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      }
+    });
+
+    if (!response.ok) {
+      const errorData = await response.text();
+      console.error('Gmail API draft send error:', {
+        status: response.status,
+        statusText: response.statusText,
+        error: errorData
+      });
+      
+      if (response.status === 403) {
+        throw new Error('Gmail API access denied. Please reconnect your Google account with Gmail permissions.');
+      }
+      
+      throw new Error(`Gmail API draft send failed: ${response.status} ${errorData}`);
+    }
+
+    return await response.json();
+  }
+
+  /**
+   * Send a message directly using Gmail API
+   */
+  private async sendGmailMessage(accessToken: string, emailData: {
+    to: string;
+    subject: string;
+    content: string;
+    inReplyTo?: string;
+    references?: string;
+  }) {
+    const { to, subject, content, inReplyTo, references } = emailData;
+
+    // Create the email message in RFC 2822 format
+    const emailHeaders = [
+      `To: ${to}`,
+      `Subject: ${subject}`,
+      'Content-Type: text/plain; charset="UTF-8"'
+    ];
+
+    if (inReplyTo) {
+      emailHeaders.push(`In-Reply-To: ${inReplyTo}`);
+    }
+
+    if (references) {
+      emailHeaders.push(`References: ${references}`);
+    }
+
+    const email = [
+      ...emailHeaders,
+      '',
+      content
+    ].join('\n');
+
+    // Base64 encode the email
+    const encodedEmail = Buffer.from(email).toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+
+    const response = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        raw: encodedEmail
+      })
+    });
+
+    if (!response.ok) {
+      const errorData = await response.text();
+      console.error('Gmail API message send error:', {
+        status: response.status,
+        statusText: response.statusText,
+        error: errorData
+      });
+      
+      if (response.status === 403) {
+        throw new Error('Gmail API access denied. Please reconnect your Google account with Gmail permissions.');
+      }
+      
+      throw new Error(`Gmail API message send failed: ${response.status} ${errorData}`);
+    }
+
+    return await response.json();
   }
 }
