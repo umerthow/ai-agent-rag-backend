@@ -112,6 +112,11 @@ export class DatabaseService {
     this.supabase = getSupabaseClient(env);
   }
 
+  // Getter for Supabase client
+  getClient(): SupabaseClient {
+    return this.supabase;
+  }
+
   // User operations
   async createUser(userData: Partial<User>): Promise<User> {
     const { data, error } = await this.supabase
@@ -271,19 +276,50 @@ export class DatabaseService {
   async searchSimilarDocuments(
     embedding: number[], 
     userId: string, 
-    threshold = 0.8, 
-    limit = 5
+    threshold = 0.3, // Lowered from 0.8 to 0.3 for better results
+    limit = 5,
+    filter: any = null
   ): Promise<any[]> {
-    const { data, error } = await this.supabase
-      .rpc('match_documents', {
-        query_embedding: embedding,
-        user_id: userId,
-        match_threshold: threshold,
-        match_count: limit,
-      });
+    console.log('Search params:', {
+      userId,
+      threshold,
+      limit,
+      filter,
+      embeddingLength: embedding?.length
+    });
 
-    if (error) throw error;
-    return data || [];
+    try {
+      // Use the enhanced match_documents function that handles both user filtering and metadata filtering
+      const { data, error } = await this.supabase
+        .rpc('match_documents', {
+          query_embedding: embedding,
+          user_id: userId,
+          match_threshold: threshold,
+          match_count: limit,
+          filter: filter  // Can be null, function handles it
+        });
+
+      if (error) {
+        console.error('Search error:', error);
+        throw error;
+      }
+      
+      console.log('Search results:', {
+        count: data?.length || 0,
+        threshold,
+        results: data?.map((r: any) => ({
+          id: r.id,
+          similarity: r.similarity,
+          source_type: r.source_type,
+          contentPreview: r.content?.substring(0, 100)
+        }))
+      });
+      
+      return data || [];
+    } catch (error) {
+      console.error('searchSimilarDocuments error:', error);
+      throw error;
+    }
   }
 
   async storeDocument(document: Partial<Document>): Promise<Document> {

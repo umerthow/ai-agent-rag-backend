@@ -170,17 +170,20 @@ CREATE TABLE IF NOT EXISTS hubspot_contacts (
   created_at TIMESTAMP DEFAULT NOW()
 );
 
--- Sync jobs tracking
-CREATE TABLE IF NOT EXISTS sync_jobs (
+-- Sync progress tracking
+CREATE TABLE IF NOT EXISTS sync_progress (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  user_id UUID REFERENCES users(id),
-  service VARCHAR(50) NOT NULL, -- 'google', 'hubspot'
-  status VARCHAR(50) DEFAULT 'pending',
-  started_at TIMESTAMP DEFAULT NOW(),
+  user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+  source VARCHAR(50) NOT NULL, -- 'gmail', 'hubspot'
+  status VARCHAR(50) DEFAULT 'pending', -- 'pending', 'in_progress', 'completed', 'failed'
+  total_items INTEGER DEFAULT 0,
+  processed_items INTEGER DEFAULT 0,
+  error_message TEXT,
+  started_at TIMESTAMP,
   completed_at TIMESTAMP,
-  items_processed INTEGER DEFAULT 0,
-  errors JSONB,
-  metadata JSONB
+  created_at TIMESTAMP DEFAULT NOW(),
+  updated_at TIMESTAMP DEFAULT NOW(),
+  UNIQUE(user_id, source)
 );
 
 -- Webhooks log
@@ -218,8 +221,8 @@ ON oauth_credentials(user_id, provider);
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_hubspot_contacts_user_email 
 ON hubspot_contacts(user_id, email);
 
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_jobs_user_service 
-ON sync_jobs(user_id, service, status);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sync_progress_user_source 
+ON sync_progress(user_id, source, status);
 EOF
 
 echo "🔍 Creating vector similarity search function..."
@@ -269,6 +272,7 @@ ALTER TABLE tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE emails_metadata ENABLE ROW LEVEL SECURITY;
 ALTER TABLE hubspot_contacts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sync_progress ENABLE ROW LEVEL SECURITY;
 
 -- RLS policies (users can only access their own data)
 CREATE POLICY "Users can view own profile" ON users
@@ -290,6 +294,9 @@ CREATE POLICY "Users can view own emails" ON emails_metadata
   FOR ALL USING (user_id = auth.uid());
 
 CREATE POLICY "Users can view own hubspot contacts" ON hubspot_contacts
+  FOR ALL USING (user_id = auth.uid());
+
+CREATE POLICY "Users can view own sync progress" ON sync_progress
   FOR ALL USING (user_id = auth.uid());
 EOF
 

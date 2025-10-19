@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { DatabaseService } from '../database/supabase';
 import { EncryptionService } from '../auth/encryption';
 import { N8NService } from './n8n';
+import { SyncService } from './sync';
 import type { Env } from '../types';
 
 const integrations = new Hono();
@@ -10,6 +11,11 @@ const integrations = new Hono();
 function getEnv(c: any): Env {
   return c.env as Env;
 }
+
+// Handle OPTIONS requests for CORS preflight
+integrations.options('*', async (c) => {
+  return c.text('', 204);
+});
 
 // Get integration status
 integrations.get('/status', async (c) => {
@@ -42,6 +48,151 @@ integrations.get('/status', async (c) => {
         code: 'INTEGRATION_ERROR', 
         message: 'Failed to get integration status' 
       } 
+    }, 500);
+  }
+});
+
+// Gmail sync endpoint
+integrations.post('/gmail/sync', async (c) => {
+  try {
+    const payload = c.get('jwtPayload');
+    const { incremental = false, maxItems = 500, since } = await c.req.json();
+    
+    const syncService = new SyncService(c.env);
+    const progress = await syncService.syncGmail(payload.sub, {
+      incremental,
+      maxItems,
+      since,
+    });
+
+    return c.json({
+      success: true,
+      progress,
+      message: `Gmail sync ${progress.status}. Processed ${progress.processedItems} emails.`,
+    });
+
+  } catch (error) {
+    console.error('Gmail sync error:', error);
+    return c.json({ 
+      error: { 
+        code: 'GMAIL_SYNC_ERROR', 
+        message: 'Failed to sync Gmail data' 
+      } 
+    }, 500);
+  }
+});
+
+// HubSpot sync endpoint
+integrations.post('/hubspot/sync', async (c) => {
+  try {
+    const payload = c.get('jwtPayload');
+    const { incremental = false, maxItems = 1000, since } = await c.req.json();
+    
+    const syncService = new SyncService(c.env);
+    const progress = await syncService.syncHubSpot(payload.sub, {
+      incremental,
+      maxItems,
+      since,
+    });
+
+    return c.json({
+      success: true,
+      progress,
+      message: `HubSpot sync ${progress.status}. Processed ${progress.processedItems} items.`,
+    });
+
+  } catch (error) {
+    console.error('HubSpot sync error:', error);
+    return c.json({ 
+      error: { 
+        code: 'HUBSPOT_SYNC_ERROR', 
+        message: 'Failed to sync HubSpot data' 
+      } 
+    }, 500);
+  }
+});
+
+// Combined sync endpoint
+integrations.post('/sync-all', async (c) => {
+  try {
+    const payload = c.get('jwtPayload');
+    const { incremental = false, maxItems = 500 } = await c.req.json();
+    
+    const syncService = new SyncService(c.env);
+    
+    // Run both syncs in parallel
+    const [gmailProgress, hubspotProgress] = await Promise.allSettled([
+      syncService.syncGmail(payload.sub, { incremental, maxItems }),
+      syncService.syncHubSpot(payload.sub, { incremental, maxItems }),
+    ]);
+
+    return c.json({
+      success: true,
+      results: {
+        gmail: gmailProgress.status === 'fulfilled' ? gmailProgress.value : { status: 'failed' },
+        hubspot: hubspotProgress.status === 'fulfilled' ? hubspotProgress.value : { status: 'failed' },
+      },
+    });
+
+  } catch (error) {
+    console.error('Combined sync error:', error);
+    return c.json({ 
+      error: { 
+        code: 'SYNC_ALL_ERROR', 
+        message: 'Failed to sync all integrations' 
+      } 
+    }, 500);
+  }
+});
+
+// Sync status endpoint
+integrations.get('/sync-status', async (c) => {
+  try {
+    const payload = c.get('jwtPayload');
+    if (!payload?.sub) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    const db = new DatabaseService(c.env);
+    const syncService = new SyncService(c.env);
+    
+    // Check connection status
+    const gmailCredentials = await db.getOAuthCredentials(payload.sub, 'google');
+    const hubspotCredentials = await db.getOAuthCredentials(payload.sub, 'hubspot');
+
+    // Get comprehensive sync status
+    const syncStatus = await syncService.getSyncStatus(payload.sub);
+    
+    console.log('Sync status being returned to frontend:', JSON.stringify(syncStatus, null, 2));
+
+    return c.json({
+      status: {
+        gmail: {
+          connected: !!gmailCredentials,
+          status: syncStatus.gmail.status,
+          lastSync: syncStatus.gmail.lastSync,
+          processedItems: syncStatus.gmail.processedItems,
+          totalItems: syncStatus.gmail.totalItems,
+          emailCount: syncStatus.gmail.emailCount
+        },
+        hubspot: {
+          connected: !!hubspotCredentials,
+          status: syncStatus.hubspot.status,
+          lastSync: syncStatus.hubspot.lastSync,
+          processedItems: syncStatus.hubspot.processedItems,
+          totalItems: syncStatus.hubspot.totalItems,
+          contactCount: syncStatus.hubspot.contactCount,
+          dealCount: syncStatus.hubspot.dealCount
+        },
+        totals: syncStatus.totals
+      }
+    });
+
+  } catch (error) {
+    console.error('Failed to get sync status:', error);
+    return c.json({ 
+      error: 'Failed to get sync status',
+      details: error instanceof Error ? error.message : 'Unknown error'
     }, 500);
   }
 });
