@@ -3,22 +3,193 @@ main = "src/index.ts"
 compatibility_date = "2024-09-23"
 compatibility_flags = ["nodejs_compat"]
 
+# Add your Cloudflare account ID here
+account_id = "69db7068b53e1bed3548526b70acdc72"
+
+# Build configuration
 [build]
 command = "npm run build"
 
+# Logging configuration
+[observability]
+enabled = true
+
+# Development environment
+[env.development]
+name = "ai-agent-rag-backend-dev"
+vars = { ENV = "development", ENVIRONMENT = "development", LOG_LEVEL = "debug"}
+
+# Enhanced logging for development
+[env.development.observability]
+enabled = true
+
+# Staging environment
 [env.staging]
 name = "ai-agent-rag-backend-staging"
-vars = { ENVIRONMENT = "staging" }
+vars = {  ENV = "staging", ENVIRONMENT = "staging", LOG_LEVEL = "debug" }
+
+# Enhanced logging for staging
+[env.staging.observability]
+enabled = true
+
+# Staging cron triggers for AI/RAG tasks
+[env.staging.triggers]
+crons = [
+  "0 */6 * * *",   # Every 6 hours - sync email data
+  "0 2 * * *",     # Daily at 2 AM - cleanup expired tokens
+  "0 */4 * * *",   # Every 4 hours - refresh OAuth tokens
+  "0 3 * * SUN"    # Weekly on Sunday at 3 AM - optimize embeddings
+]
+
+# Staging environment queues
+# [env.staging.queues]
+# producers = [
+#   { queue = "email-processing-queue-staging", binding = "EMAIL_PROCESSING_QUEUE" },
+#   { queue = "embedding-queue-staging", binding = "EMBEDDING_QUEUE" },
+#   { queue = "notification-queue-staging", binding = "NOTIFICATION_QUEUE" },
+#   { queue = "sync-queue-staging", binding = "SYNC_QUEUE" }
+# ]
+# consumers = [
+#   { queue = "email-processing-queue-staging", max_batch_size = 10, max_batch_timeout = 30 },
+#   { queue = "embedding-queue-staging", max_batch_size = 5, max_batch_timeout = 60 }
+# ]
+
+# Development KV namespaces
+[[env.development.kv_namespaces]]
+binding = "TOKEN_CACHE"
+id = "your-dev-token-cache-id"
+
+[[env.development.kv_namespaces]]
+binding = "USER_SESSIONS"
+id = "your-dev-user-sessions-id"
+
+[[env.development.kv_namespaces]]
+binding = "RATE_LIMITS"
+id = "your-dev-rate-limits-id"
+
+[[env.development.kv_namespaces]]
+binding = "OAUTH_STATES"
+id = "your-dev-oauth-states-id"
+
+# Staging KV namespaces
+[[env.staging.kv_namespaces]]
+binding = "TOKEN_CACHE"
+id = "b3991f85e17a4bdb9b14a8fc332dcc65"
+preview_id = "b3991f85e17a4bdb9b14a8fc332dcc65"
+
+[[env.staging.kv_namespaces]]
+binding = "USER_SESSIONS"
+id = "ed8df3c48a7c4f278dab0098ed0312d3"
+preview_id = "ed8df3c48a7c4f278dab0098ed0312d3"
+
+
+[[env.staging.kv_namespaces]]
+binding = "RATE_LIMITS"
+id = "a9b0b7af84bd45dabf2cc6b17de088f7"
+preview_id = "a9b0b7af84bd45dabf2cc6b17de088f7"
+
+
+[[env.staging.kv_namespaces]]
+binding = "OAUTH_STATES"
+id = "884ab2048f5d4816b1770c45e628c5ac"
+preview_id = "884ab2048f5d4816b1770c45e628c5ac"
+
+# Staging-specific D1 databases (if needed)
+# [[env.staging.d1_databases]]
+# binding = "SESSION_DB"
+# database_name = "ai-agent-sessions-staging"
+# database_id = "your-staging-d1-database-id"
 
 [env.production]
 name = "ai-agent-rag-backend-production"
-vars = { ENVIRONMENT = "production" }
+vars = {  ENV = "production", ENVIRONMENT = "production", LOG_LEVEL = "info" }
 
-# KV Namespaces for caching
+# Production logging
+[env.production.observability]
+enabled = true
+
+# Production cron triggers for AI/RAG tasks
+[env.production.triggers]
+crons = [
+  "0 */6 * * *",   # Every 6 hours - sync email data
+  "0 2 * * *",     # Daily at 2 AM - cleanup expired tokens
+  "0 */4 * * *",   # Every 4 hours - refresh OAuth tokens
+  "0 3 * * SUN"    # Weekly on Sunday at 3 AM - optimize embeddings
+]
+
+# Production environment queues
+[env.production.queues]
+producers = [
+  { queue = "email-processing-queue-prod", binding = "EMAIL_PROCESSING_QUEUE" },
+  { queue = "embedding-queue-prod", binding = "EMBEDDING_QUEUE" },
+  { queue = "notification-queue-prod", binding = "NOTIFICATION_QUEUE" },
+  { queue = "sync-queue-prod", binding = "SYNC_QUEUE" }
+]
+consumers = [
+  { queue = "email-processing-queue-prod", max_batch_size = 10, max_batch_timeout = 30 },
+  { queue = "embedding-queue-prod", max_batch_size = 5, max_batch_timeout = 60 }
+]
+
+# Production KV namespaces
+[[env.production.kv_namespaces]]
+binding = "TOKEN_CACHE"
+id = "your-production-token-cache-id"
+
+[[env.production.kv_namespaces]]
+binding = "USER_SESSIONS"
+id = "your-production-user-sessions-id"
+
+[[env.production.kv_namespaces]]
+binding = "RATE_LIMITS"
+id = "your-production-rate-limits-id"
+
+[[env.production.kv_namespaces]]
+binding = "OAUTH_STATES"
+id = "your-production-oauth-states-id"
+
+# Production-specific D1 databases (if needed)
+# [[env.production.d1_databases]]
+# binding = "SESSION_DB"
+# database_name = "ai-agent-sessions-production"
+# database_id = "your-production-d1-database-id"
+
+# Queue configuration for AI/RAG message processing
+[[queues.producers]]
+queue = "email-processing-queue"
+binding = "EMAIL_PROCESSING_QUEUE"
+
+[[queues.producers]]
+queue = "embedding-queue"
+binding = "EMBEDDING_QUEUE"
+
+[[queues.producers]]
+queue = "notification-queue"
+binding = "NOTIFICATION_QUEUE"
+
+[[queues.producers]]
+queue = "sync-queue"
+binding = "SYNC_QUEUE"
+
+# Development KV Namespaces (with preview)
 [[kv_namespaces]]
 binding = "TOKEN_CACHE"
 id = "your-kv-namespace-id"
 preview_id = "your-preview-kv-namespace-id"
+
+[[kv_namespaces]]
+binding = "USER_SESSIONS"
+id = "your-user-sessions-id"
+preview_id = "your-preview-user-sessions-id"
+
+[[kv_namespaces]]
+binding = "RATE_LIMITS"
+id = "your-rate-limits-id"
+preview_id = "your-preview-rate-limits-id"
+
+[[kv_namespaces]]
+binding = "OAUTH_STATES"
+id = "your-oauth-states-id"
+preview_id = "your-preview-oauth-states-id"
 
 # D1 Database (optional for session storage)
 # [[d1_databases]]
@@ -45,5 +216,21 @@ HUBSPOT_CLIENT_ID = "256bb95c-7c89-4a4d-b138-d39bc9a917eb"
 HUBSPOT_CLIENT_SECRET = "your-hubspot-client-secret"
 HUBSPOT_REDIRECT_URI = "http://localhost:5173/auth/hubspot/callback"
 
-# Frontend URL for redirects
+# Frontend URL for redirects (development)
 FRONTEND_URL = "http://localhost:5173"
+
+# Additional environment variables
+N8N_WEBHOOK_BASE_URL = "your-n8n-webhook-url"
+N8N_API_KEY = "your-n8n-api-key"
+GMAIL_WEBHOOK_SECRET = "your-gmail-webhook-secret"
+EMBEDDING_MODEL = "text-embedding-ada-002"
+
+# Database configuration
+DATABASE_URL = "your-database-url"
+SUPABASE_URL = "your-supabase-url"
+SUPABASE_ANON_KEY = "your-supabase-anon-key"
+SUPABASE_SERVICE_KEY = "your-supabase-service-key"
+
+# Deployment specific configurations
+# These will be overridden by secrets in staging/production
+JWT_REFRESH_SECRET = "your-jwt-refresh-secret"
