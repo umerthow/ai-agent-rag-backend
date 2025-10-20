@@ -56,7 +56,7 @@ integrations.get('/status', async (c) => {
 integrations.post('/gmail/sync', async (c) => {
   try {
     const payload = c.get('jwtPayload');
-    const { incremental = false, maxItems = 500, since } = await c.req.json();
+    const { incremental = false, maxItems = 50, since } = await c.req.json(); // Reduced from 500 to 50
     
     const syncService = new SyncService(c.env);
     const progress = await syncService.syncGmail(payload.sub, {
@@ -86,7 +86,7 @@ integrations.post('/gmail/sync', async (c) => {
 integrations.post('/hubspot/sync', async (c) => {
   try {
     const payload = c.get('jwtPayload');
-    const { incremental = false, maxItems = 1000, since } = await c.req.json();
+    const { incremental = false, maxItems = 50, since } = await c.req.json();
     
     const syncService = new SyncService(c.env);
     const progress = await syncService.syncHubSpot(payload.sub, {

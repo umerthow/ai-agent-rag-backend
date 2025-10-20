@@ -3,6 +3,7 @@ import { EncryptionService } from '../auth/encryption';
 import { GmailService } from './gmail';
 import { HubSpotOAuthService } from '../auth/hubspot';
 import { RAGService } from '../chat/rag';
+import { EmailBatchProcessor, BatchErrorHandler } from '../utils/batchProcessor';
 
 export interface SyncProgress {
   userId: string;
@@ -74,8 +75,8 @@ export class SyncService {
       const maxItems = options.maxItems || 500;
 
       do {
-        // Fetch emails in batches
-        const batchSize = Math.min(100, maxItems - totalProcessed);
+        // Fetch emails in smaller batches to stay within subrequest limits
+        const batchSize = Math.min(20, maxItems - totalProcessed); // Reduced from 100 to 20
         const emailResult = await this.gmailService.fetchEmails(userId, {
           maxResults: batchSize,
           pageToken: nextPageToken,
@@ -86,7 +87,7 @@ export class SyncService {
           break;
         }
 
-        // Process and store emails
+        // Process and store emails (this now handles chunking internally)
         await this.processEmailBatch(userId, emailResult.messages);
 
         totalProcessed += emailResult.messages.length;
@@ -316,47 +317,62 @@ export class SyncService {
   }
 
   private async processEmailBatch(userId: string, emails: any[]) {
-    for (const email of emails) {
-      try {
+    console.log(`Processing ${emails.length} emails for user ${userId} with batch processor`);
+    
+    // Use EmailBatchProcessor to handle subrequest limits
+    const results = await EmailBatchProcessor.processEmails(
+      emails,
+      async (email) => {
         // Create comprehensive email content for embedding
         const emailContent = this.formatEmailForEmbedding(email);
         
         // Generate embedding
         const embedding = await this.ragService.generateEmbedding(emailContent);
 
-        // Store as document
-        await this.db.storeDocument({
-          content: emailContent,
-          embedding,
-          user_id: userId,
-          source_type: 'email',
-          source_id: email.id,
-          metadata: {
-            subject: email.subject,
-            from: email.from,
-            to: email.to,
+        // Store as document and metadata in parallel
+        await Promise.all([
+          this.db.storeDocument({
+            content: emailContent,
+            embedding,
+            user_id: userId,
+            source_type: 'email',
+            source_id: email.id,
+            metadata: {
+              subject: email.subject,
+              from: email.from,
+              to: email.to,
+              date: email.date,
+              threadId: email.threadId,
+              snippet: email.snippet,
+            },
+          }),
+          this.db.storeEmailMetadata({
+            email_id: email.id,
+            user_id: userId,
+            thread_id: email.threadId,
+            email_from: email.from,
+            email_to: email.to,
             date: email.date,
-            threadId: email.threadId,
-            snippet: email.snippet,
-          },
-        });
+            email_subject: email.subject,
+            email_text: email.content,
+            processed: true,
+          })
+        ]);
 
-        // Store email metadata
-        await this.db.storeEmailMetadata({
-          email_id: email.id,
-          user_id: userId,
-          thread_id: email.threadId,
-          email_from: email.from,
-          email_to: email.to,
-          date: email.date,
-          email_subject: email.subject,
-          email_text: email.content,
-          processed: true,
-        });
-
-      } catch (error) {
-        console.error(`Error processing email ${email.id}:`, error);
+        return { success: true, emailId: email.id };
+      },
+      {
+        maxSubrequests: 45, // Safe limit under Cloudflare's 50
+        delayBetweenChunks: 200, // 200ms delay between chunks
       }
+    );
+
+    // Log processing summary
+    const summary = BatchErrorHandler.createErrorSummary(results);
+    console.log(`Email batch processing summary:`, summary);
+    
+    if (summary.failed > 0) {
+      console.warn(`${summary.failed} out of ${summary.total} emails failed to process`);
     }
   }
 
