@@ -37,8 +37,8 @@ app.use('*', cors({
       'http://localhost:5173',    // Vite default
       'http://localhost:4173',    // Vite preview
       'http://localhost:8080',    // Vue CLI default
-      'http://localhost:3001',    // Alternative React port
-      'https://your-frontend.com' // Production domain
+      'http://localhost:3001',    // Alternative React port,
+      'https://develop.d77borcrxhd9z.amplifyapp.com' // Production domain
     ];
     
     // In development, allow any localhost origin
