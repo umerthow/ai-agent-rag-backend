@@ -14,9 +14,9 @@ export interface BatchProcessingOptions {
  * Cloudflare Workers have a limit of 50 subrequests per request
  */
 export class BatchProcessor {
-  private static readonly DEFAULT_MAX_SUBREQUESTS = 45; // Leave some buffer
-  private static readonly DEFAULT_CHUNK_SIZE = 10;
-  private static readonly DEFAULT_DELAY = 100; // ms
+  private static readonly DEFAULT_MAX_SUBREQUESTS = 30; // Much more conservative buffer
+  private static readonly DEFAULT_CHUNK_SIZE = 5; // Smaller chunks
+  private static readonly DEFAULT_DELAY = 200; // Longer delay
 
   /**
    * Process an array of items in controlled batches
@@ -41,6 +41,14 @@ export class BatchProcessor {
         try {
           return await processor(item);
         } catch (error) {
+          const errorMsg = error instanceof Error ? error.message : String(error);
+          
+          // Handle subrequest limit errors specifically
+          if (errorMsg.includes('Too many subrequests')) {
+            console.error(`❌ BATCH PROCESSOR: Subrequest limit exceeded in chunk ${Math.floor(i / chunkSize) + 1}`);
+            throw error; // Re-throw to stop processing
+          }
+          
           console.error('Error processing item:', error);
           return null; // Return null for failed items
         }
@@ -100,24 +108,24 @@ export class EmailBatchProcessor {
    * Process emails with optimized batching for AI/RAG operations
    * Each email typically requires:
    * - 1 subrequest for embedding generation (OpenAI API)
-   * - 1 subrequest for document storage (Supabase)
-   * - 1 subrequest for metadata storage (Supabase)
-   * Total: 3 subrequests per email
+   * - 2 subrequests for parallel database operations (documents + metadata)
+   * - Additional internal API calls for Gmail/HubSpot data
+   * Total: 5+ subrequests per email (being conservative)
    */
   static async processEmails<T>(
     emails: T[],
     processor: (email: T) => Promise<any>,
     options: BatchProcessingOptions = {}
   ): Promise<any[]> {
-    const SUBREQUESTS_PER_EMAIL = 3;
+    const SUBREQUESTS_PER_EMAIL = 6; // Increased to be more conservative
     
     return BatchProcessor.processWithSubrequestLimit(
       emails,
       processor,
       SUBREQUESTS_PER_EMAIL,
       {
-        maxSubrequests: 45, // Safe limit under 50
-        delayBetweenChunks: 150, // Slightly longer delay for AI operations
+        maxSubrequests: 30, // Much more conservative limit
+        delayBetweenChunks: 300, // Longer delay between chunks
         ...options,
       }
     );

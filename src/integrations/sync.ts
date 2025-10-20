@@ -104,6 +104,7 @@ export class SyncService {
       progress.status = 'completed';
       progress.totalItems = totalProcessed;
       progress.completedAt = new Date();
+      progress.errorMessage = undefined; // Clear any previous error messages on successful completion
 
       // Update last sync timestamp
       await this.updateLastSyncDate(userId, 'gmail');
@@ -113,7 +114,27 @@ export class SyncService {
     } catch (error) {
       console.error(`Gmail sync failed for user ${userId}:`, error);
       progress.status = 'failed';
-      progress.errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      
+      // Check if this is an authentication/decryption error
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      if (errorMessage.includes('Decryption failed') || 
+          errorMessage.includes('authentication has expired') || 
+          errorMessage.includes('reconnect your Google account')) {
+        
+        progress.errorMessage = 'Authentication required - please reconnect your Google account';
+        
+        // Mark user as needing re-authentication
+        try {
+          await this.db.updateUser(userId, { 
+            google_connected: false 
+          });
+          console.log(`🔒 Marked user ${userId} as needing Google re-authentication`);
+        } catch (updateError) {
+          console.error(`Failed to update user authentication status:`, updateError);
+        }
+      } else {
+        progress.errorMessage = errorMessage;
+      }
     }
 
     // Final progress update
@@ -145,38 +166,76 @@ export class SyncService {
         throw new Error('No HubSpot credentials found. Please connect your HubSpot account first.');
       }
 
-      console.log('HubSpot credentials found, decrypting access token...');
-      let accessToken = await this.encryption.decrypt(credentials.access_token);
-      console.log('Access token decrypted successfully');
-      
+      // Decrypt tokens with proper error handling and refresh logic
+      let accessToken: string | null = null;
+      let refreshToken: string | null = null;
+
+      // Try to decrypt access token
+      try {
+        accessToken = await this.encryption.decrypt(credentials.access_token);
+        console.log(`✅ Successfully decrypted HubSpot access token for user ${userId}`);
+      } catch (decryptError) {
+        console.warn(`⚠️ Failed to decrypt HubSpot access token for user ${userId}:`, decryptError);
+        // Don't throw yet - we might be able to refresh it
+      }
+
+      // Try to decrypt refresh token
+      if (credentials.refresh_token) {
+        try {
+          refreshToken = await this.encryption.decrypt(credentials.refresh_token);
+          console.log(`✅ Successfully decrypted HubSpot refresh token for user ${userId}`);
+        } catch (decryptError) {
+          console.warn(`⚠️ Failed to decrypt HubSpot refresh token for user ${userId}:`, decryptError);
+        }
+      }
+
       const hubspotService = new HubSpotOAuthService({
         clientId: this.env.HUBSPOT_CLIENT_ID,
         clientSecret: this.env.HUBSPOT_CLIENT_SECRET,
         redirectUri: this.env.HUBSPOT_REDIRECT_URI,
       });
 
-      // Try to refresh token if we have a refresh token
-      if (credentials.refresh_token) {
+      // If access token failed to decrypt but we have refresh token, try to get new access token
+      if (!accessToken && refreshToken) {
+        console.log(`🔄 Attempting to refresh HubSpot access token for user ${userId}...`);
         try {
-          console.log('Attempting to refresh HubSpot access token...');
-          const refreshToken = await this.encryption.decrypt(credentials.refresh_token);
           const tokenResponse = await hubspotService.refreshAccessToken(refreshToken);
           
-          // Update the access token
-          accessToken = tokenResponse.access_token;
-          
-          // Update stored credentials with new tokens
-          await this.db.updateOAuthCredentials(userId, 'hubspot', {
-            access_token: await this.encryption.encrypt(tokenResponse.access_token),
-            refresh_token: tokenResponse.refresh_token ? await this.encryption.encrypt(tokenResponse.refresh_token) : credentials.refresh_token,
-            token_expiry: new Date(Date.now() + (tokenResponse.expires_in * 1000)).toISOString(),
-          });
-          
-          console.log('HubSpot access token refreshed successfully');
+          if (tokenResponse.access_token) {
+            accessToken = tokenResponse.access_token;
+            console.log(`✅ Successfully refreshed HubSpot access token for user ${userId}`);
+            
+            // Save the new access token
+            await this.db.updateOAuthCredentials(userId, 'hubspot', {
+              access_token: await this.encryption.encrypt(tokenResponse.access_token),
+              refresh_token: tokenResponse.refresh_token ? await this.encryption.encrypt(tokenResponse.refresh_token) : credentials.refresh_token,
+              token_expiry: new Date(Date.now() + (tokenResponse.expires_in * 1000)).toISOString(),
+            });
+          }
         } catch (refreshError) {
-          console.warn('Failed to refresh HubSpot token, using existing token:', refreshError);
-          // Continue with existing token - it might still work
+          console.error(`❌ Failed to refresh HubSpot access token for user ${userId}:`, refreshError);
         }
+      }
+
+      // If we still don't have an access token, authentication has completely failed
+      if (!accessToken) {
+        console.error(`❌ No valid HubSpot access token available for user ${userId} - authentication required`);
+        
+        // Mark sync jobs as requiring re-authentication
+        const supabase = this.db.getClient();
+        await supabase
+          .from('sync_progress')
+          .upsert({
+            user_id: userId,
+            source: 'hubspot',
+            status: 'failed',
+            error_message: 'Authentication required - please reconnect your HubSpot account',
+            updated_at: new Date().toISOString()
+          }, {
+            onConflict: 'user_id,source'
+          });
+        
+        throw new Error('HubSpot authentication has expired. Please reconnect your HubSpot account.');
       }
 
       let totalProcessed = 0;
@@ -223,6 +282,7 @@ export class SyncService {
       progress.status = 'completed';
       progress.totalItems = progress.processedItems; // Set total items to processed items
       progress.completedAt = new Date();
+      progress.errorMessage = undefined; // Clear any previous error messages on successful completion
 
       // Update last sync timestamp
       await this.updateLastSyncDate(userId, 'hubspot');
@@ -232,7 +292,27 @@ export class SyncService {
     } catch (error) {
       console.error(`HubSpot sync failed for user ${userId}:`, error);
       progress.status = 'failed';
-      progress.errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      
+      // Check if this is an authentication/decryption error
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      if (errorMessage.includes('Decryption failed') || 
+          errorMessage.includes('authentication has expired') || 
+          errorMessage.includes('reconnect your HubSpot account')) {
+        
+        progress.errorMessage = 'Authentication required - please reconnect your HubSpot account';
+        
+        // Mark user as needing re-authentication
+        try {
+          await this.db.updateUser(userId, { 
+            hubspot_connected: false 
+          });
+          console.log(`🔒 Marked user ${userId} as needing HubSpot re-authentication`);
+        } catch (updateError) {
+          console.error(`Failed to update user authentication status:`, updateError);
+        }
+      } else {
+        progress.errorMessage = errorMessage;
+      }
     }
 
     // Final progress update
@@ -319,60 +399,87 @@ export class SyncService {
   private async processEmailBatch(userId: string, emails: any[]) {
     console.log(`Processing ${emails.length} emails for user ${userId} with batch processor`);
     
-    // Use EmailBatchProcessor to handle subrequest limits
-    const results = await EmailBatchProcessor.processEmails(
-      emails,
-      async (email) => {
-        // Create comprehensive email content for embedding
-        const emailContent = this.formatEmailForEmbedding(email);
-        
-        // Generate embedding
-        const embedding = await this.ragService.generateEmbedding(emailContent);
+    try {
+      // Use EmailBatchProcessor to handle subrequest limits
+      const results = await EmailBatchProcessor.processEmails(
+        emails,
+        async (email) => {
+          try {
+            // Create comprehensive email content for embedding
+            const emailContent = this.formatEmailForEmbedding(email);
+            
+            // Generate embedding
+            const embedding = await this.ragService.generateEmbedding(emailContent);
 
-        // Store as document and metadata in parallel
-        await Promise.all([
-          this.db.storeDocument({
-            content: emailContent,
-            embedding,
-            user_id: userId,
-            source_type: 'email',
-            source_id: email.id,
-            metadata: {
-              subject: email.subject,
-              from: email.from,
-              to: email.to,
-              date: email.date,
-              threadId: email.threadId,
-              snippet: email.snippet,
-            },
-          }),
-          this.db.storeEmailMetadata({
-            email_id: email.id,
-            user_id: userId,
-            thread_id: email.threadId,
-            email_from: email.from,
-            email_to: email.to,
-            date: email.date,
-            email_subject: email.subject,
-            email_text: email.content,
-            processed: true,
-          })
-        ]);
+            // Store as document and metadata in parallel
+            await Promise.all([
+              this.db.storeDocument({
+                content: emailContent,
+                embedding,
+                user_id: userId,
+                source_type: 'email',
+                source_id: email.id,
+                metadata: {
+                  subject: email.subject,
+                  from: email.from,
+                  to: email.to,
+                  date: email.date,
+                  threadId: email.threadId,
+                  snippet: email.snippet,
+                },
+              }),
+              this.db.storeEmailMetadata({
+                email_id: email.id,
+                user_id: userId,
+                thread_id: email.threadId,
+                email_from: email.from,
+                email_to: email.to,
+                date: email.date,
+                email_subject: email.subject,
+                email_text: email.content,
+                processed: true,
+              })
+            ]);
 
-        return { success: true, emailId: email.id };
-      },
-      {
-        maxSubrequests: 45, // Safe limit under Cloudflare's 50
-        delayBetweenChunks: 200, // 200ms delay between chunks
+            return email.id;
+          } catch (error) {
+            const errorMsg = error instanceof Error ? error.message : String(error);
+            
+            // If we hit subrequest limit, stop processing immediately
+            if (errorMsg.includes('Too many subrequests')) {
+              console.error(`❌ EMAIL BATCH: Subrequest limit reached while processing email ${email.id}`);
+              throw error; // This will stop the entire batch processing
+            }
+            
+            console.error(`❌ Failed to process email ${email.id}:`, error);
+            return null;
+          }
+        },
+        {
+          maxSubrequests: 30, // Conservative limit under Cloudflare's 50
+          delayBetweenChunks: 300, // 300ms delay between chunks
+        }
+      );
+
+      // Log processing summary
+      const summary = BatchErrorHandler.createErrorSummary(results);
+      console.log(`Email batch processing summary:`, summary);
+      
+      if (summary.failed > 0) {
+        console.warn(`${summary.failed} out of ${summary.total} emails failed to process`);
       }
-    );
-
-    // Log processing summary
-    const summary = BatchErrorHandler.createErrorSummary(results);
-    console.log(`Email batch processing summary:`, summary);
-    
-    if (summary.failed > 0) {
-      console.warn(`${summary.failed} out of ${summary.total} emails failed to process`);
+      
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error);
+      
+      if (errorMsg.includes('Too many subrequests')) {
+        console.error(`❌ EMAIL BATCH: Hit subrequest limit, stopping batch processing`);
+        console.log(`⚠️ RECOMMENDATION: Reduce maxItems in sync options or increase delays`);
+        throw new Error(`Batch processing stopped due to subrequest limit: ${errorMsg}`);
+      }
+      
+      console.error(`❌ EMAIL BATCH: Unexpected error during batch processing:`, error);
+      throw error;
     }
   }
 

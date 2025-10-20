@@ -40,12 +40,31 @@ export class GmailService {
     // Get OAuth credentials
     const credentials = await this.db.getOAuthCredentials(userId, 'google');
     if (!credentials) {
-      throw new Error('No Google credentials found for user');
+      throw new Error('No Google credentials found for user. Please reconnect your Google account.');
     }
 
-    // Decrypt tokens
-    const accessToken = await this.encryption.decrypt(credentials.access_token);
-    const refreshToken = await this.encryption.decrypt(credentials.refresh_token);
+    // Decrypt tokens with proper error handling and refresh logic
+    let accessToken: string | null = null;
+    let refreshToken: string | null = null;
+
+    // Try to decrypt access token
+    try {
+      accessToken = await this.encryption.decrypt(credentials.access_token);
+      console.log(`✅ Successfully decrypted access token for user ${userId}`);
+    } catch (decryptError) {
+      console.warn(`⚠️ Failed to decrypt access token for user ${userId}:`, decryptError);
+      // Don't throw yet - we might be able to refresh it
+    }
+
+    // Try to decrypt refresh token
+    if (credentials.refresh_token) {
+      try {
+        refreshToken = await this.encryption.decrypt(credentials.refresh_token);
+        console.log(`✅ Successfully decrypted refresh token for user ${userId}`);
+      } catch (decryptError) {
+        console.warn(`⚠️ Failed to decrypt refresh token for user ${userId}:`, decryptError);
+      }
+    }
 
     // Setup OAuth2 client
     const oauth2Client = new google.auth.OAuth2(
@@ -54,10 +73,58 @@ export class GmailService {
       this.env.GOOGLE_REDIRECT_URI
     );
 
-    oauth2Client.setCredentials({
+    // If access token failed to decrypt but we have refresh token, try to get new access token
+    if (!accessToken && refreshToken) {
+      console.log(`🔄 Attempting to refresh access token for user ${userId}...`);
+      try {
+        oauth2Client.setCredentials({ refresh_token: refreshToken });
+        const { credentials: newCreds } = await oauth2Client.refreshAccessToken();
+        
+        if (newCreds.access_token) {
+          accessToken = newCreds.access_token;
+          console.log(`✅ Successfully refreshed access token for user ${userId}`);
+          
+          // Save the new access token
+          await this.db.updateOAuthCredentials(userId, 'google', {
+            access_token: await this.encryption.encrypt(newCreds.access_token),
+            token_expiry: newCreds.expiry_date ? new Date(newCreds.expiry_date).toISOString() : undefined,
+          });
+        }
+      } catch (refreshError) {
+        console.error(`❌ Failed to refresh access token for user ${userId}:`, refreshError);
+      }
+    }
+
+    // If we still don't have an access token, authentication has completely failed
+    if (!accessToken) {
+      console.error(`❌ No valid access token available for user ${userId} - authentication required`);
+      
+      // Mark sync jobs as requiring re-authentication
+      const supabase = this.db.getClient();
+      await supabase
+        .from('sync_progress')
+        .upsert({
+          user_id: userId,
+          source: 'gmail',
+          status: 'failed',
+          error_message: 'Authentication required - please reconnect your Google account',
+          updated_at: new Date().toISOString()
+        }, {
+          onConflict: 'user_id,source'
+        });
+      
+      throw new Error('Google authentication has expired. Please reconnect your Google account.');
+    }
+
+    const credentials_to_set: any = {
       access_token: accessToken,
-      refresh_token: refreshToken,
-    });
+    };
+
+    if (refreshToken) {
+      credentials_to_set.refresh_token = refreshToken;
+    }
+
+    oauth2Client.setCredentials(credentials_to_set);
 
     // Handle token refresh
     oauth2Client.on('tokens', async (tokens: any) => {

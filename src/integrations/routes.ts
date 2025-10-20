@@ -117,7 +117,7 @@ integrations.post('/hubspot/sync', async (c) => {
 integrations.post('/sync-all', async (c) => {
   try {
     const payload = c.get('jwtPayload');
-    const { incremental = false, maxItems = 500 } = await c.req.json();
+    const { incremental = false, maxItems = 20 } = await c.req.json(); // Reduced for subrequest limits
     
     const syncService = new SyncService(c.env);
     
