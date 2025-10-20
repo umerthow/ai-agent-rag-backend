@@ -3,6 +3,7 @@ import { DatabaseService } from '../database/supabase';
 import { EncryptionService } from '../auth/encryption';
 import { N8NService } from './n8n';
 import { SyncService } from './sync';
+import { SyncSchedulerService } from './scheduler';
 import type { Env } from '../types';
 
 const integrations = new Hono();
@@ -339,6 +340,102 @@ integrations.post('/:provider/test', async (c) => {
       error: { 
         code: 'TEST_ERROR', 
         message: 'Failed to test integration' 
+      } 
+    }, 500);
+  }
+});
+
+// Manual trigger for sync scheduler (admin/testing endpoint)
+integrations.post('/sync/trigger', async (c) => {
+  try {
+    const payload = c.get('jwtPayload');
+    console.log(`🔧 MANUAL SYNC TRIGGER by user ${payload.sub.substring(0, 8)}...`);
+
+    // Initialize scheduler service
+    const scheduler = new SyncSchedulerService(getEnv(c));
+    
+    // Run the sync scheduler
+    await scheduler.runScheduledSync();
+    
+    return c.json({
+      success: true,
+      message: 'Sync scheduler triggered successfully',
+      triggeredBy: payload.sub,
+      triggeredAt: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error('Manual sync trigger failed:', error);
+    return c.json({ 
+      error: { 
+        code: 'SYNC_TRIGGER_ERROR', 
+        message: 'Failed to trigger sync scheduler' 
+      } 
+    }, 500);
+  }
+});
+
+// Get sync scheduler status and recent activity
+integrations.get('/sync/scheduler/status', async (c) => {
+  try {
+    const db = new DatabaseService(getEnv(c));
+    const supabase = db.getClient();
+
+    // Get recent sync activity (last 24 hours)
+    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    
+    const { data: recentSyncs, error } = await supabase
+      .from('sync_progress')
+      .select('user_id, source, status, processed_items, error_message, updated_at')
+      .gte('updated_at', twentyFourHoursAgo)
+      .order('updated_at', { ascending: false })
+      .limit(50);
+
+    if (error) {
+      throw error;
+    }
+
+    // Get summary statistics
+    const { data: stats } = await supabase
+      .from('sync_progress')
+      .select('source, status')
+      .gte('updated_at', twentyFourHoursAgo);
+
+    const summary = {
+      total: stats?.length || 0,
+      gmail: {
+        completed: stats?.filter(s => s.source === 'gmail' && s.status === 'completed').length || 0,
+        failed: stats?.filter(s => s.source === 'gmail' && s.status === 'failed').length || 0,
+        inProgress: stats?.filter(s => s.source === 'gmail' && s.status === 'in_progress').length || 0
+      },
+      hubspot: {
+        completed: stats?.filter(s => s.source === 'hubspot' && s.status === 'completed').length || 0,
+        failed: stats?.filter(s => s.source === 'hubspot' && s.status === 'failed').length || 0,
+        inProgress: stats?.filter(s => s.source === 'hubspot' && s.status === 'in_progress').length || 0
+      }
+    };
+
+    return c.json({
+      schedulerStatus: 'active',
+      cronSchedule: '*/5 * * * *', // Every 5 minutes
+      lastCheck: new Date().toISOString(),
+      summary,
+      recentActivity: recentSyncs?.map(sync => ({
+        userId: sync.user_id.substring(0, 8) + '...',
+        service: sync.source,
+        status: sync.status,
+        processedItems: sync.processed_items,
+        error: sync.status === 'failed' ? sync.error_message : undefined,
+        timestamp: sync.updated_at
+      })) || []
+    });
+
+  } catch (error) {
+    console.error('Failed to get scheduler status:', error);
+    return c.json({ 
+      error: { 
+        code: 'SCHEDULER_STATUS_ERROR', 
+        message: 'Failed to get scheduler status' 
       } 
     }, 500);
   }

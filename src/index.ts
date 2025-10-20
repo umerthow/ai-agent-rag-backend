@@ -11,6 +11,9 @@ import webhookRoutes from './webhooks/routes';
 import userRoutes from './auth/userRoutes';
 import integrationRoutes from './integrations/routes';
 
+// Service imports
+import { SyncSchedulerService } from './integrations/scheduler';
+
 // Middleware imports
 import { rateLimiter } from './utils/rateLimiter';
 import { errorHandler } from './utils/errorHandler';
@@ -139,5 +142,34 @@ app.notFound((c) => {
     } 
   }, 404);
 });
+
+// Scheduled function handler for cron jobs
+export async function scheduled(
+  controller: ScheduledController,
+  env: Env,
+  ctx: ExecutionContext
+): Promise<void> {
+  try {
+    console.log('🕐 CRON JOB TRIGGERED:', {
+      cron: controller.cron,
+      scheduledTime: new Date(controller.scheduledTime).toISOString(),
+      event: 'sync_scheduler'
+    });
+
+    // Initialize the sync scheduler service
+    const scheduler = new SyncSchedulerService(env);
+    
+    // Run the scheduled sync
+    await scheduler.runScheduledSync();
+    
+    console.log('✅ CRON JOB COMPLETED successfully');
+    
+  } catch (error) {
+    console.error('❌ CRON JOB FAILED:', error);
+    
+    // Don't throw the error - log it and continue
+    // Cloudflare will mark the execution as failed if we throw
+  }
+}
 
 export default app;
