@@ -696,11 +696,12 @@ export class SyncService {
       console.log('Gmail sync data:', gmailSync, 'Error:', gmailError);
       console.log('HubSpot sync data:', hubspotSync, 'Error:', hubspotError);
 
-      // Get total counts
+      // Get total counts - Count emails from documents table where source_type = 'email'
       const { count: emailCount } = await supabase
-        .from('email_metadata')
+        .from('documents')
         .select('*', { count: 'exact', head: true })
-        .eq('user_id', userId);
+        .eq('user_id', userId)
+        .eq('source_type', 'email');
 
       const { count: contactCount } = await supabase
         .from('documents')
@@ -720,6 +721,13 @@ export class SyncService {
         .from('documents')
         .select('*', { count: 'exact', head: true })
         .eq('user_id', userId);
+
+      console.log('📊 SYNC STATUS COUNTS:', {
+        emailCount,
+        contactCount, 
+        dealCount,
+        documentCount
+      });
 
       return {
         gmail: {

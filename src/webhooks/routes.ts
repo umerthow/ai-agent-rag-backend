@@ -566,12 +566,301 @@ webhooks.post('/proactive/test', async (c) => {
 
 // Proactive webhook health check
 webhooks.get('/proactive/health', async (c) => {
-  return c.json({ 
+  return c.json({
     status: 'ok', 
     timestamp: new Date().toISOString(),
     services: ['gmail', 'calendar', 'hubspot'],
     proactiveAgent: 'enabled'
   });
+});
+
+// Admin endpoint to sync all users (no authentication required)
+webhooks.post('/admin/sync-all-users', async (c) => {
+  try {
+    const env = getEnv(c);
+    const { 
+      provider = 'all',  // 'gmail', 'hubspot', or 'all'
+      maxUsers = 50,     // Limit number of users to process
+      batchSize = 5      // Process users in batches
+    } = await c.req.json().catch(() => ({}));
+
+    console.log('🚀 ADMIN SYNC: Starting sync for all users...', {
+      provider,
+      maxUsers,
+      batchSize,
+      timestamp: new Date().toISOString()
+    });
+
+    const db = new DatabaseService(env);
+    
+    // Get all users with OAuth credentials
+    const { data: users, error } = await (db as any).supabase
+      .from('users')
+      .select(`
+        id, 
+        email, 
+        google_connected,
+        hubspot_connected
+      `)
+      .limit(maxUsers);
+      
+    if (error) {
+      console.error('❌ ADMIN SYNC: Failed to fetch users:', error);
+      return c.json({ 
+        error: 'Failed to fetch users',
+        details: error.message 
+      }, 500);
+    }
+
+    if (!users || users.length === 0) {
+      return c.json({ 
+        message: 'No users found',
+        syncedUsers: [],
+        totalUsers: 0 
+      });
+    }
+
+    console.log(`📊 ADMIN SYNC: Found ${users.length} users to process`);
+
+    const { SyncService } = await import('../integrations/sync');
+    const syncService = new SyncService(env);
+    
+    const syncResults: any[] = [];
+    let processedCount = 0;
+    
+    // Process users in batches to avoid overwhelming the system
+    for (let i = 0; i < users.length; i += batchSize) {
+      const batch = users.slice(i, i + batchSize);
+      console.log(`📦 ADMIN SYNC: Processing batch ${Math.floor(i/batchSize) + 1}/${Math.ceil(users.length/batchSize)}`);
+      
+      const batchPromises = batch.map(async (user: any) => {
+        const userResults: any = {
+          userId: user.id,
+          email: user.email,
+          gmail: null,
+          hubspot: null
+        };
+        
+        try {
+          // Sync Gmail if requested and user has Gmail connected
+          if ((provider === 'all' || provider === 'gmail') && user.google_connected) {
+            console.log(`📧 ADMIN SYNC: Starting Gmail sync for ${user.email}`);
+            try {
+              const gmailResult = await syncService.syncGmail(user.id, {
+                incremental: true,
+                maxItems: 100  // Smaller batch for admin sync
+              });
+              userResults.gmail = {
+                status: gmailResult.status,
+                processedItems: gmailResult.processedItems,
+                totalItems: gmailResult.totalItems
+              };
+              console.log(`✅ Gmail sync completed for ${user.email}: ${gmailResult.processedItems} items`);
+            } catch (gmailError) {
+              console.error(`❌ Gmail sync failed for ${user.email}:`, gmailError);
+              userResults.gmail = {
+                status: 'failed',
+                error: gmailError instanceof Error ? gmailError.message : 'Unknown error'
+              };
+            }
+          }
+          
+          // Sync HubSpot if requested and user has HubSpot connected
+          if ((provider === 'all' || provider === 'hubspot') && user.hubspot_connected) {
+            console.log(`🔗 ADMIN SYNC: Starting HubSpot sync for ${user.email}`);
+            try {
+              const hubspotResult = await syncService.syncHubSpot(user.id, {
+                incremental: true,
+                maxItems: 200  // Smaller batch for admin sync
+              });
+              userResults.hubspot = {
+                status: hubspotResult.status,
+                processedItems: hubspotResult.processedItems,
+                totalItems: hubspotResult.totalItems
+              };
+              console.log(`✅ HubSpot sync completed for ${user.email}: ${hubspotResult.processedItems} items`);
+            } catch (hubspotError) {
+              console.error(`❌ HubSpot sync failed for ${user.email}:`, hubspotError);
+              userResults.hubspot = {
+                status: 'failed',
+                error: hubspotError instanceof Error ? hubspotError.message : 'Unknown error'
+              };
+            }
+          }
+          
+        } catch (userError) {
+          console.error(`❌ ADMIN SYNC: User sync failed for ${user.email}:`, userError);
+          userResults.error = userError instanceof Error ? userError.message : 'Unknown error';
+        }
+        
+        processedCount++;
+        return userResults;
+      });
+      
+      // Wait for batch to complete
+      const batchResults = await Promise.all(batchPromises);
+      syncResults.push(...batchResults);
+      
+      // Small delay between batches to avoid overwhelming the system
+      if (i + batchSize < users.length) {
+        await new Promise(resolve => setTimeout(resolve, 1000)); // 1 second delay
+      }
+    }
+
+    const summary = {
+      totalUsers: users.length,
+      processedUsers: processedCount,
+      provider,
+      syncResults,
+      completedAt: new Date().toISOString(),
+      stats: {
+        gmailSyncs: syncResults.filter(r => r.gmail?.status === 'completed').length,
+        hubspotSyncs: syncResults.filter(r => r.hubspot?.status === 'completed').length,
+        gmailFailures: syncResults.filter(r => r.gmail?.status === 'failed').length,
+        hubspotFailures: syncResults.filter(r => r.hubspot?.status === 'failed').length,
+      }
+    };
+
+    console.log('🎉 ADMIN SYNC: Completed sync for all users', summary.stats);
+
+    return c.json(summary);
+
+  } catch (error) {
+    console.error('❌ ADMIN SYNC: Failed:', error);
+    return c.json({ 
+      error: 'Admin sync failed',
+      message: error instanceof Error ? error.message : 'Unknown error',
+      timestamp: new Date().toISOString()
+    }, 500);
+  }
+});
+
+// Admin endpoint to clean up corrupted tokens (no authentication required)
+webhooks.post('/admin/cleanup-corrupted-tokens', async (c) => {
+  try {
+    const env = getEnv(c);
+    const { 
+      autoDelete = false,  // Set to true to automatically delete corrupted tokens
+      maxUsers = 100       // Limit number of users to check
+    } = await c.req.json().catch(() => ({}));
+
+    console.log('🧹 ADMIN CLEANUP: Starting corrupted token cleanup...', {
+      autoDelete,
+      maxUsers,
+      timestamp: new Date().toISOString()
+    });
+
+    const db = new DatabaseService(env);
+    const encryption = new EncryptionService(env.ENCRYPTION_KEY);
+    
+    // Get all OAuth credentials
+    const { data: credentials, error } = await (db as any).supabase
+      .from('oauth_credentials')
+      .select('*')
+      .limit(maxUsers * 2); // Assume max 2 providers per user
+      
+    if (error) {
+      console.error('❌ ADMIN CLEANUP: Failed to fetch credentials:', error);
+      return c.json({ 
+        error: 'Failed to fetch credentials',
+        details: error.message 
+      }, 500);
+    }
+
+    if (!credentials || credentials.length === 0) {
+      return c.json({ 
+        message: 'No OAuth credentials found',
+        corruptedTokens: [],
+        totalChecked: 0 
+      });
+    }
+
+    console.log(`🔍 ADMIN CLEANUP: Checking ${credentials.length} OAuth credentials`);
+
+    const results = {
+      totalChecked: credentials.length,
+      corruptedTokens: [] as any[],
+      cleanedCount: 0,
+      errors: [] as any[]
+    };
+
+    for (const cred of credentials) {
+      try {
+        // Try to decrypt the access token
+        await encryption.decrypt(cred.access_token);
+        
+        // Try to decrypt refresh token if it exists
+        if (cred.refresh_token) {
+          await encryption.decrypt(cred.refresh_token);
+        }
+        
+        // If we get here, tokens are valid
+        console.log(`✅ Valid tokens for user ${cred.user_id} (${cred.provider})`);
+        
+      } catch (decryptError) {
+        const corruptedInfo = {
+          userId: cred.user_id,
+          provider: cred.provider,
+          error: decryptError instanceof Error ? decryptError.message : 'Unknown decryption error',
+          createdAt: cred.created_at,
+          updatedAt: cred.updated_at
+        };
+        
+        results.corruptedTokens.push(corruptedInfo);
+        console.warn(`🔒 Corrupted tokens for user ${cred.user_id} (${cred.provider})`);
+        
+        if (autoDelete) {
+          try {
+            // Delete corrupted credentials
+            await db.deleteOAuthCredentials(cred.user_id, cred.provider);
+            
+            // Update user connection status
+            const updateField = cred.provider === 'google' ? 'google_connected' : 'hubspot_connected';
+            await db.updateUser(cred.user_id, { 
+              [updateField]: false 
+            });
+            
+            results.cleanedCount++;
+            console.log(`🗑️ Deleted corrupted credentials for user ${cred.user_id} (${cred.provider})`);
+            
+          } catch (deleteError) {
+            results.errors.push({
+              userId: cred.user_id,
+              provider: cred.provider,
+              action: 'delete',
+              error: deleteError instanceof Error ? deleteError.message : 'Unknown error'
+            });
+            console.error(`❌ Failed to delete corrupted credentials:`, deleteError);
+          }
+        }
+      }
+    }
+    
+    const summary = {
+      ...results,
+      completedAt: new Date().toISOString(),
+      recommendation: results.corruptedTokens.length > 0 
+        ? 'Users with corrupted tokens need to re-authenticate their accounts'
+        : 'All tokens are valid'
+    };
+
+    console.log('🧹 ADMIN CLEANUP: Token cleanup completed', {
+      totalChecked: summary.totalChecked,
+      corruptedFound: summary.corruptedTokens.length,
+      cleaned: summary.cleanedCount,
+      errors: summary.errors.length
+    });
+
+    return c.json(summary);
+
+  } catch (error) {
+    console.error('❌ ADMIN CLEANUP: Failed:', error);
+    return c.json({ 
+      error: 'Token cleanup failed',
+      message: error instanceof Error ? error.message : 'Unknown error',
+      timestamp: new Date().toISOString()
+    }, 500);
+  }
 });
 
 export default webhooks;
