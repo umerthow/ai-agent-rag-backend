@@ -690,6 +690,9 @@ export class AIChatService {
       case 'scheduleFollowUp':
         return await this.scheduleFollowUp(parameters, userId);
       
+      case 'analyzeDeals':
+        return await this.analyzeDeals(parameters, userId);
+      
       default:
         throw new Error(`Unknown tool: ${toolName}`);
     }
@@ -895,11 +898,6 @@ export class AIChatService {
       // Add signature if requested
       if (includeSignature && user?.preferences?.emailSignature) {
         emailContent += '\n\n' + user.preferences.emailSignature;
-      } else if (includeSignature) {
-        // Default signature with user's name if no custom signature
-        const userName = user?.name || 'User';
-        const userFirstName = userName.split(' ')[0];
-        emailContent += `\n\nBest regards,\n${userFirstName}`;
       }
 
       // Get Gmail credentials

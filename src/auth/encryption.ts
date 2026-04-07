@@ -1,20 +1,32 @@
 // Encryption service for OAuth credentials
 export class EncryptionService {
   private key: string;
+  private crypto: Crypto;
 
   constructor(key: string) {
     this.key = key;
+    // Support both Cloudflare Workers and Node.js environments
+    this.crypto = (() => {
+      if (typeof globalThis !== 'undefined' && (globalThis as any).crypto) {
+        return (globalThis as any).crypto;
+      }
+      if (typeof (globalThis as any).window !== 'undefined' && (globalThis as any).window.crypto) {
+        return (globalThis as any).window.crypto;
+      }
+      // Fallback to Node.js crypto.webcrypto
+      return require('crypto').webcrypto;
+    })();
   }
 
   async encrypt(text: string): Promise<string> {
     const encoder = new TextEncoder();
     const data = encoder.encode(text);
     
-    // Generate a random IV
-    const iv = crypto.getRandomValues(new Uint8Array(12));
+    // Generate a random IV - use instance crypto for cross-platform compatibility
+    const iv = this.crypto.getRandomValues(new Uint8Array(12));
     
     // Derive a proper 256-bit key from the provided key using PBKDF2
-    const keyMaterial = await crypto.subtle.importKey(
+    const keyMaterial = await this.crypto.subtle.importKey(
       'raw',
       encoder.encode(this.key),
       { name: 'PBKDF2' },
@@ -22,7 +34,7 @@ export class EncryptionService {
       ['deriveKey']
     );
 
-    const cryptoKey = await crypto.subtle.deriveKey(
+    const cryptoKey = await this.crypto.subtle.deriveKey(
       {
         name: 'PBKDF2',
         salt: encoder.encode('ai-agent-salt'), // Use a fixed salt for consistency
@@ -36,7 +48,7 @@ export class EncryptionService {
     );
 
     // Encrypt the data
-    const encrypted = await crypto.subtle.encrypt(
+    const encrypted = await this.crypto.subtle.encrypt(
       { name: 'AES-GCM', iv },
       cryptoKey,
       data
@@ -63,7 +75,7 @@ export class EncryptionService {
     const encrypted = combined.slice(12);
 
     // Derive the same key using PBKDF2
-    const keyMaterial = await crypto.subtle.importKey(
+    const keyMaterial = await this.crypto.subtle.importKey(
       'raw',
       encoder.encode(this.key),
       { name: 'PBKDF2' },
@@ -71,7 +83,7 @@ export class EncryptionService {
       ['deriveKey']
     );
 
-    const cryptoKey = await crypto.subtle.deriveKey(
+    const cryptoKey = await this.crypto.subtle.deriveKey(
       {
         name: 'PBKDF2',
         salt: encoder.encode('ai-agent-salt'), // Same salt as encryption
@@ -85,7 +97,7 @@ export class EncryptionService {
     );
 
     // Decrypt the data
-    const decrypted = await crypto.subtle.decrypt(
+    const decrypted = await this.crypto.subtle.decrypt(
       { name: 'AES-GCM', iv },
       cryptoKey,
       encrypted
@@ -124,8 +136,19 @@ export class EncryptionService {
 
 // Generate a random state string for OAuth
 export function generateState(): string {
-  const array = crypto.getRandomValues(new Uint8Array(32));
-  return Array.from(array, byte => byte.toString(16).padStart(2, '0')).join('');
+  const cryptoInstance = (() => {
+    if (typeof globalThis !== 'undefined' && (globalThis as any).crypto) {
+      return (globalThis as any).crypto;
+    }
+    if (typeof (globalThis as any).window !== 'undefined' && (globalThis as any).window.crypto) {
+      return (globalThis as any).window.crypto;
+    }
+    // Fallback to Node.js crypto.webcrypto
+    return require('crypto').webcrypto;
+  })();
+  
+  const array = cryptoInstance.getRandomValues(new Uint8Array(32));
+  return Array.from(array, (byte: number) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 // Validate email format
@@ -136,6 +159,17 @@ export function isValidEmail(email: string): boolean {
 
 // Generate API key
 export function generateApiKey(): string {
-  const array = crypto.getRandomValues(new Uint8Array(32));
-  return 'ak_' + Array.from(array, byte => byte.toString(16).padStart(2, '0')).join('');
+  const cryptoInstance = (() => {
+    if (typeof globalThis !== 'undefined' && (globalThis as any).crypto) {
+      return (globalThis as any).crypto;
+    }
+    if (typeof (globalThis as any).window !== 'undefined' && (globalThis as any).window.crypto) {
+      return (globalThis as any).window.crypto;
+    }
+    // Fallback to Node.js crypto.webcrypto
+    return require('crypto').webcrypto;
+  })();
+  
+  const array = cryptoInstance.getRandomValues(new Uint8Array(32));
+  return 'ak_' + Array.from(array, (byte: number) => byte.toString(16).padStart(2, '0')).join('');
 }

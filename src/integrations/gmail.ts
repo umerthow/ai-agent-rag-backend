@@ -99,6 +99,36 @@ export class GmailService {
     if (!accessToken) {
       console.error(`❌ No valid access token available for user ${userId} - authentication required`);
       
+      // If both access and refresh tokens are corrupted, clean up the OAuth credentials
+      const bothTokensCorrupted = !refreshToken; // If we couldn't decrypt refresh token either
+      
+      if (bothTokensCorrupted) {
+        console.warn(`🧹 Both access and refresh tokens are corrupted for user ${userId}, cleaning up OAuth credentials...`);
+        
+        try {
+          // Delete the corrupted OAuth credentials
+          const supabase = this.db.getClient();
+          await supabase
+            .from('oauth_credentials')
+            .delete()
+            .eq('user_id', userId)
+            .eq('provider', 'google');
+          
+          // Update user's connection status
+          await supabase
+            .from('users')
+            .update({ 
+              google_connected: false,
+              updated_at: new Date().toISOString()
+            })
+            .eq('id', userId);
+            
+          console.log(`✅ Cleaned up corrupted Google OAuth credentials for user ${userId}`);
+        } catch (cleanupError) {
+          console.error(`Failed to cleanup corrupted credentials for user ${userId}:`, cleanupError);
+        }
+      }
+      
       // Mark sync jobs as requiring re-authentication
       const supabase = this.db.getClient();
       await supabase

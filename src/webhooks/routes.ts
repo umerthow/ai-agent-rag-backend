@@ -863,4 +863,134 @@ webhooks.post('/admin/cleanup-corrupted-tokens', async (c) => {
   }
 });
 
+// Admin endpoint to clean up specific user's corrupted tokens
+webhooks.post('/admin/cleanup-user-tokens/:userId', async (c) => {
+  try {
+    const env = getEnv(c);
+    const userId = c.req.param('userId');
+    
+    if (!userId) {
+      return c.json({ error: 'userId parameter is required' }, 400);
+    }
+
+    console.log(`🧹 ADMIN CLEANUP: Cleaning up tokens for user ${userId}...`);
+
+    const db = new DatabaseService(env);
+    const encryption = new EncryptionService(env.ENCRYPTION_KEY);
+    
+    // Get user's OAuth credentials
+    const { data: credentials, error } = await (db as any).supabase
+      .from('oauth_credentials')
+      .select('*')
+      .eq('user_id', userId);
+      
+    if (error) {
+      return c.json({ 
+        error: 'Failed to fetch user credentials',
+        details: error.message 
+      }, 500);
+    }
+
+    if (!credentials || credentials.length === 0) {
+      return c.json({ 
+        message: 'No OAuth credentials found for this user',
+        userId 
+      });
+    }
+
+    const results = {
+      userId,
+      cleaned: [] as any[],
+      errors: [] as any[]
+    };
+
+    for (const cred of credentials) {
+      try {
+        // Try to decrypt tokens to check if they're corrupted
+        let accessTokenCorrupted = false;
+        let refreshTokenCorrupted = false;
+
+        try {
+          await encryption.decrypt(cred.access_token);
+        } catch {
+          accessTokenCorrupted = true;
+        }
+
+        if (cred.refresh_token) {
+          try {
+            await encryption.decrypt(cred.refresh_token);
+          } catch {
+            refreshTokenCorrupted = true;
+          }
+        }
+
+        // If either token is corrupted, clean up
+        if (accessTokenCorrupted || refreshTokenCorrupted) {
+          console.log(`🗑️ Deleting corrupted ${cred.provider} credentials for user ${userId}`);
+          
+          // Delete OAuth credentials
+          await (db as any).supabase
+            .from('oauth_credentials')
+            .delete()
+            .eq('id', cred.id);
+          
+          // Update user connection status
+          const updateField = cred.provider === 'google' ? 'google_connected' : 'hubspot_connected';
+          await (db as any).supabase
+            .from('users')
+            .update({ 
+              [updateField]: false,
+              updated_at: new Date().toISOString()
+            })
+            .eq('id', userId);
+
+          // Update sync progress to show authentication required
+          await (db as any).supabase
+            .from('sync_progress')
+            .upsert({
+              user_id: userId,
+              source: cred.provider === 'google' ? 'gmail' : 'hubspot',
+              status: 'failed',
+              error_message: `Authentication required - please reconnect your ${cred.provider} account`,
+              updated_at: new Date().toISOString()
+            }, {
+              onConflict: 'user_id,source'
+            });
+
+          results.cleaned.push({
+            provider: cred.provider,
+            accessTokenCorrupted,
+            refreshTokenCorrupted,
+            createdAt: cred.created_at
+          });
+        } else {
+          console.log(`✅ ${cred.provider} tokens are valid for user ${userId}`);
+        }
+
+      } catch (error) {
+        console.error(`❌ Error processing ${cred.provider} credentials:`, error);
+        results.errors.push({
+          provider: cred.provider,
+          error: error instanceof Error ? error.message : 'Unknown error'
+        });
+      }
+    }
+
+    console.log(`🎯 ADMIN CLEANUP: Completed cleanup for user ${userId}`, results);
+
+    return c.json({
+      success: true,
+      ...results,
+      summary: `Cleaned ${results.cleaned.length} corrupted credentials, ${results.errors.length} errors`
+    });
+
+  } catch (error) {
+    console.error('❌ ADMIN CLEANUP: Failed for user:', error);
+    return c.json({ 
+      error: 'User token cleanup failed',
+      message: error instanceof Error ? error.message : 'Unknown error'
+    }, 500);
+  }
+});
+
 export default webhooks;

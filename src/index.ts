@@ -10,6 +10,7 @@ import taskRoutes from './tasks/routes';
 import webhookRoutes from './webhooks/routes';
 import userRoutes from './auth/userRoutes';
 import integrationRoutes from './integrations/routes';
+import agentsRoutes from './agents/routes';
 
 // Service imports
 import { SyncSchedulerService } from './integrations/scheduler';
@@ -115,6 +116,7 @@ app.route('/api/user', userRoutes);
 app.route('/api/chat', chatRoutes);
 app.route('/api/tasks', taskRoutes);
 app.route('/api/integrations', integrationRoutes);
+app.route('/api/agents', agentsRoutes);
 
 // Search endpoint (will be implemented in chat routes)
 app.post('/api/search', async (c) => {

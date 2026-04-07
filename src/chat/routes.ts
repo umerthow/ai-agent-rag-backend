@@ -1,10 +1,19 @@
 import { Hono } from 'hono';
+import { cors } from 'hono/cors';
 import { DatabaseService } from '../database/supabase';
 import { RAGService, SearchFilters, MultiSourceSearchOptions } from './rag';
 import { ToolService } from './tools';
 import { AIChatService } from './aiChatService';
+import { StreamingChatService } from './streamingChatService';
 
 const chat = new Hono();
+
+// Enable CORS for all chat routes
+chat.use('/*', cors({
+  origin: ['http://localhost:5173', 'http://localhost:3000'],
+  allowHeaders: ['Content-Type', 'Authorization'],
+  allowMethods: ['GET', 'POST', 'OPTIONS'],
+}));
 
 // Get chat history
 chat.get('/messages', async (c) => {
@@ -419,6 +428,66 @@ chat.get('/search/sources', async (c) => {
         message: 'Failed to get search sources' 
       } 
     }, 500);
+  }
+});
+
+// Streaming AI Chat endpoint with real-time status updates
+chat.post('/ai-chat/stream', async (c) => {
+  try {
+    const payload = c.get('jwtPayload');
+    const { message, sessionId } = await c.req.json();
+
+    if (!message || typeof message !== 'string') {
+      return c.json({
+        error: { 
+          code: 'INVALID_MESSAGE', 
+          message: 'Message is required and must be a string' 
+        }
+      }, 400);
+    }
+
+    console.log('🚀 STREAMING CHAT REQUEST:', {
+      userId: payload.sub.substring(0, 8) + '...',
+      message: message.substring(0, 100) + '...',
+      sessionId: sessionId || 'NO_SESSION'
+    });
+
+    const streamingService = new StreamingChatService(c.env as any);
+    const stream = await streamingService.createStream(
+      message,
+      payload.sub,
+      sessionId
+    );
+
+    return new Response(stream, {
+      headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        'Access-Control-Allow-Methods': 'POST, OPTIONS'
+      }
+    });
+
+  } catch (error) {
+    console.error('Streaming chat error:', error);
+    
+    // Return error as SSE event
+    const errorEvent = `data: ${JSON.stringify({
+      type: 'error',
+      content: `❌ Error: ${error instanceof Error ? error.message : 'Unknown error'}`,
+      timestamp: new Date().toISOString()
+    })}\n\n`;
+    
+    return new Response(errorEvent, {
+      status: 500,
+      headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive'
+      }
+    });
   }
 });
 

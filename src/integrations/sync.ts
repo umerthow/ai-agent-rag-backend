@@ -72,11 +72,11 @@ export class SyncService {
 
       let totalProcessed = 0;
       let nextPageToken: string | undefined;
-      const maxItems = options.maxItems || 500;
+      const maxItems = options.maxItems || 10; // Much more conservative default
 
       do {
-        // Fetch emails in smaller batches to stay within subrequest limits
-        const batchSize = Math.min(20, maxItems - totalProcessed); // Reduced from 100 to 20
+        // Fetch emails in very small batches to stay within subrequest limits
+        const batchSize = Math.min(5, maxItems - totalProcessed); // Reduced to just 5 emails per batch
         const emailResult = await this.gmailService.fetchEmails(userId, {
           maxResults: batchSize,
           pageToken: nextPageToken,
@@ -221,6 +221,36 @@ export class SyncService {
       if (!accessToken) {
         console.error(`❌ No valid HubSpot access token available for user ${userId} - authentication required`);
         
+        // If both access and refresh tokens are corrupted, clean up the OAuth credentials
+        const bothTokensCorrupted = !refreshToken; // If we couldn't decrypt refresh token either
+        
+        if (bothTokensCorrupted) {
+          console.warn(`🧹 Both access and refresh tokens are corrupted for user ${userId}, cleaning up HubSpot OAuth credentials...`);
+          
+          try {
+            // Delete the corrupted OAuth credentials
+            const supabase = this.db.getClient();
+            await supabase
+              .from('oauth_credentials')
+              .delete()
+              .eq('user_id', userId)
+              .eq('provider', 'hubspot');
+            
+            // Update user's connection status
+            await supabase
+              .from('users')
+              .update({ 
+                hubspot_connected: false,
+                updated_at: new Date().toISOString()
+              })
+              .eq('id', userId);
+              
+            console.log(`✅ Cleaned up corrupted HubSpot OAuth credentials for user ${userId}`);
+          } catch (cleanupError) {
+            console.error(`Failed to cleanup corrupted HubSpot credentials for user ${userId}:`, cleanupError);
+          }
+        }
+        
         // Mark sync jobs as requiring re-authentication
         const supabase = this.db.getClient();
         await supabase
@@ -361,6 +391,33 @@ export class SyncService {
     } while (after && contactsProcessed < maxItems / 2);
   }
 
+  private async processHubSpotContact(userId: string, contact: any, notes: any[]) {
+    // Format contact data for embedding
+    const contactContent = this.formatContactForEmbedding(contact, notes);
+    
+    // Generate embedding
+    const embedding = await this.ragService.generateEmbedding(contactContent);
+
+    // Store as document
+    await this.db.storeDocument({
+      content: contactContent,
+      embedding,
+      user_id: userId,
+      source_type: 'hubspot',
+      source_id: contact.id,
+      metadata: {
+        type: 'contact',
+        name: `${contact.properties.firstname || ''} ${contact.properties.lastname || ''}`.trim(),
+        email: contact.properties.email,
+        company: contact.properties.company,
+        phone: contact.properties.phone,
+        createdate: contact.properties.createdate,
+        lastmodifieddate: contact.properties.lastmodifieddate,
+        noteCount: notes.length,
+      },
+    });
+  }
+
   private async syncHubSpotDeals(
     userId: string,
     hubspotService: HubSpotOAuthService,
@@ -397,117 +454,84 @@ export class SyncService {
   }
 
   private async processEmailBatch(userId: string, emails: any[]) {
-    console.log(`Processing ${emails.length} emails for user ${userId} with batch processor`);
+    console.log(`Processing ${emails.length} emails for user ${userId} with sequential processor`);
     
     try {
-      // Use EmailBatchProcessor to handle subrequest limits
-      const results = await EmailBatchProcessor.processEmails(
-        emails,
-        async (email) => {
-          try {
-            // Create comprehensive email content for embedding
-            const emailContent = this.formatEmailForEmbedding(email);
-            
-            // Generate embedding
-            const embedding = await this.ragService.generateEmbedding(emailContent);
+      // Process emails ONE BY ONE to avoid subrequest limits
+      // Each email uses 10+ subrequests (embedding + multiple DB operations)
+      const results = [];
+      
+      for (let i = 0; i < emails.length; i++) {
+        const email = emails[i];
+        console.log(`📧 Processing email ${i + 1}/${emails.length}: ${email.id}`);
+        
+        try {
+          // Create comprehensive email content for embedding
+          const emailContent = this.formatEmailForEmbedding(email);
+          
+          // Generate embedding (1 subrequest)
+          const embedding = await this.ragService.generateEmbedding(emailContent);
 
-            // Store as document and metadata in parallel
-            await Promise.all([
-              this.db.storeDocument({
-                content: emailContent,
-                embedding,
-                user_id: userId,
-                source_type: 'email',
-                source_id: email.id,
-                metadata: {
-                  subject: email.subject,
-                  from: email.from,
-                  to: email.to,
-                  date: email.date,
-                  threadId: email.threadId,
-                  snippet: email.snippet,
-                },
-              }),
-              this.db.storeEmailMetadata({
-                email_id: email.id,
-                user_id: userId,
-                thread_id: email.threadId,
-                email_from: email.from,
-                email_to: email.to,
-                date: email.date,
-                email_subject: email.subject,
-                email_text: email.content,
-                processed: true,
-              })
-            ]);
+          // Store document (multiple subrequests)
+          await this.db.storeDocument({
+            content: emailContent,
+            embedding,
+            user_id: userId,
+            source_type: 'email',
+            source_id: email.id,
+            metadata: {
+              subject: email.subject,
+              from: email.from,
+              to: email.to,
+              date: email.date,
+              threadId: email.threadId,
+              snippet: email.snippet,
+            },
+          });
 
-            return email.id;
-          } catch (error) {
-            const errorMsg = error instanceof Error ? error.message : String(error);
-            
-            // If we hit subrequest limit, stop processing immediately
-            if (errorMsg.includes('Too many subrequests')) {
-              console.error(`❌ EMAIL BATCH: Subrequest limit reached while processing email ${email.id}`);
-              throw error; // This will stop the entire batch processing
-            }
-            
-            console.error(`❌ Failed to process email ${email.id}:`, error);
-            return null;
+          // Store email metadata (multiple subrequests)
+          await this.db.storeEmailMetadata({
+            email_id: email.id,
+            user_id: userId,
+            thread_id: email.threadId,
+            email_from: email.from,
+            email_to: email.to,
+            date: email.date,
+            email_subject: email.subject,
+            email_text: email.content,
+            processed: true,
+          });
+
+          results.push(email.id);
+          console.log(`✅ Successfully processed email ${email.id}`);
+          
+          // Add delay between emails to avoid overwhelming the system
+          if (i < emails.length - 1) {
+            await new Promise(resolve => setTimeout(resolve, 100));
           }
-        },
-        {
-          maxSubrequests: 30, // Conservative limit under Cloudflare's 50
-          delayBetweenChunks: 300, // 300ms delay between chunks
-        }
-      );
 
-      // Log processing summary
-      const summary = BatchErrorHandler.createErrorSummary(results);
-      console.log(`Email batch processing summary:`, summary);
-      
-      if (summary.failed > 0) {
-        console.warn(`${summary.failed} out of ${summary.total} emails failed to process`);
+        } catch (error) {
+          const errorMsg = error instanceof Error ? error.message : String(error);
+          
+          // If we hit subrequest limit, stop processing immediately
+          if (errorMsg.includes('Too many subrequests')) {
+            console.error(`❌ EMAIL BATCH: Subrequest limit reached while processing email ${email.id}`);
+            console.error(`⚠️ EMAIL BATCH: Stopping processing at email ${i + 1}/${emails.length}`);
+            break; // Stop processing more emails
+          }
+          
+          console.error(`❌ Error processing email ${email.id}:`, error);
+          results.push(null);
+        }
       }
-      
+
+            console.log(`📊 EMAIL BATCH: Successfully processed ${results.filter(r => r !== null).length}/${emails.length} emails`);
+      return results;
+
     } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : String(error);
-      
-      if (errorMsg.includes('Too many subrequests')) {
-        console.error(`❌ EMAIL BATCH: Hit subrequest limit, stopping batch processing`);
-        console.log(`⚠️ RECOMMENDATION: Reduce maxItems in sync options or increase delays`);
-        throw new Error(`Batch processing stopped due to subrequest limit: ${errorMsg}`);
-      }
-      
-      console.error(`❌ EMAIL BATCH: Unexpected error during batch processing:`, error);
+      console.error('❌ EMAIL BATCH: Critical error during email processing:', error);
       throw error;
     }
-  }
-
-  private async processHubSpotContact(userId: string, contact: any, notes: any[]) {
-    // Format contact data for embedding
-    const contactContent = this.formatContactForEmbedding(contact, notes);
-    
-    // Generate embedding
-    const embedding = await this.ragService.generateEmbedding(contactContent);
-
-    // Store as document
-    await this.db.storeDocument({
-      content: contactContent,
-      embedding,
-      user_id: userId,
-      source_type: 'hubspot',
-      source_id: contact.id,
-      metadata: {
-        type: 'contact',
-        name: `${contact.properties.firstname || ''} ${contact.properties.lastname || ''}`.trim(),
-        email: contact.properties.email,
-        company: contact.properties.company,
-        phone: contact.properties.phone,
-        createdate: contact.properties.createdate,
-        lastmodifieddate: contact.properties.lastmodifieddate,
-        noteCount: notes.length,
-      },
-    });
   }
 
   private async processHubSpotDeal(userId: string, deal: any) {

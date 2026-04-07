@@ -6,6 +6,16 @@ compatibility_flags = ["nodejs_compat"]
 # Add your Cloudflare account ID here
 account_id = "69db7068b53e1bed3548526b70acdc72"
 
+# Cloudflare AI binding
+[ai]
+binding = "AI"
+
+# Cloudflare Workflows bindings (commented out - requires setup)
+# [[workflows]]
+# name = "ai-workflow"
+# class_name = "AIWorkflow" 
+# binding = "WORKFLOWS"
+
 # Build configuration
 [build]
 command = "npm run build"
